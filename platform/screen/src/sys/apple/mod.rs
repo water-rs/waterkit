@@ -203,7 +203,10 @@ mod macos {
     #[cfg(feature = "gpu")]
     pub use capturer::{ScreenStreamCapturer, init_screen_stream};
     #[cfg(feature = "display-stream")]
-    pub(super) use sck::{capture_error, display_filter, find_display};
+    pub(super) use sck::{
+        capture_error, display_filter, dropped_completion, find_display,
+        require_screen_capture_access,
+    };
     #[cfg(feature = "screenshot")]
     pub use screenshot::capture_screenshot;
 
@@ -219,33 +222,82 @@ mod macos {
         use objc2::rc::Retained;
         #[cfg(any(feature = "gpu", feature = "display-stream"))]
         use objc2_core_graphics::CGDirectDisplayID;
+        use objc2_core_graphics::CGPreflightScreenCaptureAccess;
         #[cfg(any(feature = "screenshot", feature = "gpu"))]
         use objc2_core_video::kCVPixelFormatType_32BGRA;
-        use objc2_foundation::NSArray;
-        #[cfg(feature = "display-stream")]
-        use objc2_foundation::NSError;
+        use objc2_foundation::{NSArray, NSError};
         #[cfg(any(feature = "gpu", feature = "display-stream"))]
         use objc2_screen_capture_kit::SCShareableContent;
         #[cfg(any(feature = "screenshot", feature = "gpu"))]
         use objc2_screen_capture_kit::SCStreamConfiguration;
-        use objc2_screen_capture_kit::{SCContentFilter, SCDisplay};
-        #[cfg(feature = "display-stream")]
-        use objc2_screen_capture_kit::{SCStreamErrorCode, SCStreamErrorDomain};
+        use objc2_screen_capture_kit::{
+            SCContentFilter, SCDisplay, SCStreamErrorCode, SCStreamErrorDomain,
+        };
 
-        #[cfg(any(feature = "gpu", feature = "display-stream"))]
         use crate::Error;
 
+        /// Fails fast with [`Error::PermissionDenied`] when macOS Screen
+        /// Recording TCC (`kTCCServiceScreenCapture`) is not granted to this
+        /// process, avoiding a headless prompt or a silently dropped
+        /// `SCShareableContent` completion handler.
+        pub fn require_screen_capture_access() -> Result<(), Error> {
+            if !CGPreflightScreenCaptureAccess() {
+                tracing::warn!(
+                    "Screen Recording TCC grant (kTCCServiceScreenCapture) is missing \
+                     (CGPreflightScreenCaptureAccess returned false)"
+                );
+                return Err(Error::PermissionDenied);
+            }
+            Ok(())
+        }
+
+        /// Classifies a dropped `ScreenCaptureKit` completion handler given
+        /// whether Screen Recording TCC preflight reported access granted.
+        fn classify_dropped_completion(context: &str, screen_recording_granted: bool) -> Error {
+            if !screen_recording_granted {
+                tracing::warn!(
+                    context,
+                    "ScreenCaptureKit dropped its completion before replying while \
+                     Screen Recording TCC grant (kTCCServiceScreenCapture) is missing"
+                );
+                return Error::PermissionDenied;
+            }
+            Error::Platform(format!(
+                "{context} dropped its completion before replying \
+                 (CGPreflightScreenCaptureAccess is true; ScreenCaptureKit direct-capture \
+                 consent or replayd XPC may be unavailable)"
+            ))
+        }
+
+        /// Maps a dropped `ScreenCaptureKit` completion handler using the
+        /// current Screen Recording TCC preflight state.
+        pub fn dropped_completion(context: &str) -> Error {
+            classify_dropped_completion(context, CGPreflightScreenCaptureAccess())
+        }
+
         /// Maps a `ScreenCaptureKit` error, reported by the call named
-        /// `context`, to the crate's error: a declined Screen Recording grant is
-        /// [`Error::PermissionDenied`].
-        #[cfg(feature = "display-stream")]
+        /// `context`, to the crate's error: a declined Screen Recording grant or
+        /// direct-capture consent is [`Error::PermissionDenied`].
         pub fn capture_error(context: &str, error: &NSError) -> Error {
             // SAFETY: a constant string ScreenCaptureKit exports.
             let domain = unsafe { SCStreamErrorDomain };
-            if &*error.domain() == domain && error.code() == SCStreamErrorCode::UserDeclined.0 {
+            let code = error.code();
+            if &*error.domain() == domain && code == SCStreamErrorCode::UserDeclined.0 {
+                tracing::warn!(
+                    context,
+                    domain = %error.domain(),
+                    code,
+                    description = %error.localizedDescription(),
+                    screen_recording_preflight = CGPreflightScreenCaptureAccess(),
+                    "ScreenCaptureKit declined capture permission"
+                );
                 return Error::PermissionDenied;
             }
-            Error::Platform(format!("{context}: {}", error.localizedDescription()))
+            Error::Platform(format!(
+                "{context}: {} (domain {}, code {code})",
+                error.localizedDescription(),
+                error.domain()
+            ))
         }
 
         /// The shareable display whose `CGDirectDisplayID` is `display_id`.
@@ -293,6 +345,66 @@ mod macos {
             }
             (filter, config)
         }
+
+        #[cfg(test)]
+        mod tests {
+            use objc2_foundation::NSError;
+            use objc2_screen_capture_kit::{SCStreamErrorCode, SCStreamErrorDomain};
+
+            use super::{capture_error, classify_dropped_completion};
+            use crate::Error;
+
+            #[test]
+            fn user_declined_maps_to_permission_denied() {
+                // SAFETY: a constant string ScreenCaptureKit exports.
+                let domain = unsafe { SCStreamErrorDomain };
+                let error = NSError::new(SCStreamErrorCode::UserDeclined.0, domain);
+                assert!(matches!(
+                    capture_error("SCShareableContent", &error),
+                    Error::PermissionDenied
+                ));
+            }
+
+            #[test]
+            fn other_sck_errors_carry_domain_and_code() {
+                // SAFETY: a constant string ScreenCaptureKit exports.
+                let domain = unsafe { SCStreamErrorDomain };
+                let code = SCStreamErrorCode::InternalError.0;
+                let error = NSError::new(code, domain);
+                let mapped = capture_error("SCShareableContent", &error);
+                match mapped {
+                    Error::Platform(message) => {
+                        assert!(message.contains("SCShareableContent"), "{message}");
+                        assert!(message.contains(&code.to_string()), "{message}");
+                        assert!(message.contains(&domain.to_string()), "{message}");
+                    }
+                    other => panic!("expected Error::Platform, got {other:?}"),
+                }
+            }
+
+            #[test]
+            fn dropped_completion_without_tcc_maps_to_permission_denied() {
+                assert!(matches!(
+                    classify_dropped_completion("SCShareableContent", false),
+                    Error::PermissionDenied
+                ));
+            }
+
+            #[test]
+            fn dropped_completion_with_tcc_names_direct_capture_consent() {
+                let mapped = classify_dropped_completion("SCShareableContent", true);
+                match mapped {
+                    Error::Platform(message) => {
+                        assert!(
+                            message.contains("CGPreflightScreenCaptureAccess is true"),
+                            "{message}"
+                        );
+                        assert!(message.contains("direct-capture consent"), "{message}");
+                    }
+                    other => panic!("expected Error::Platform, got {other:?}"),
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -319,7 +431,9 @@ mod macos {
             SCStreamConfiguration, SCStreamDelegate, SCStreamOutput, SCStreamOutputType,
         };
 
-        use super::sck::filter_and_config;
+        use super::sck::{
+            capture_error, dropped_completion, filter_and_config, require_screen_capture_access,
+        };
         use crate::{Error, ImageFormat};
 
         /// Shared result slot for the screenshot oneshot: whichever completion
@@ -421,10 +535,7 @@ mod macos {
                 fn did_stop_with_error(&self, _stream: &SCStream, error: &NSError) {
                     let sender = self.ivars().sender.lock().unwrap().take();
                     if let Some(sender) = sender {
-                        let _ = sender.send(Err(Error::Platform(format!(
-                            "SCStream didStopWithError: {}",
-                            error.localizedDescription()
-                        ))));
+                        let _ = sender.send(Err(capture_error("SCStream didStopWithError", error)));
                     }
                     self.ivars().stream.lock().unwrap().take();
                 }
@@ -473,12 +584,7 @@ mod macos {
                     Some(DispatchQueue::main()),
                 )
             }
-            .map_err(|error| {
-                Error::Platform(format!(
-                    "SCStream addStreamOutput: {}",
-                    error.localizedDescription()
-                ))
-            })?;
+            .map_err(|error| capture_error("SCStream addStreamOutput", &error))?;
             // The handler owns the stream so both live until a callback fires.
             *handler.ivars().stream.lock().unwrap() = Some(stream.clone());
             let started = {
@@ -491,12 +597,10 @@ mod macos {
                         return;
                     };
                     // SAFETY: `error` is non-null and valid for the callback.
-                    let message = unsafe { &*error }.localizedDescription().to_string();
+                    let mapped = capture_error("SCStream startCapture", unsafe { &*error });
                     let sender = handler.ivars().sender.lock().unwrap().take();
                     if let Some(sender) = sender {
-                        let _ = sender.send(Err(Error::Platform(format!(
-                            "SCStream startCapture: {message}"
-                        ))));
+                        let _ = sender.send(Err(mapped));
                     }
                 })
             };
@@ -512,8 +616,7 @@ mod macos {
         ) -> Result<(Retained<SCContentFilter>, Retained<SCStreamConfiguration>), Error> {
             if !error.is_null() {
                 // SAFETY: `error` is non-null and valid for the callback duration.
-                let message = unsafe { &*error }.localizedDescription().to_string();
-                return Err(Error::Platform(format!("SCShareableContent: {message}")));
+                return Err(capture_error("SCShareableContent", unsafe { &*error }));
             }
             // SAFETY: `content` is an autoreleased object valid for the callback.
             let Some(content) = (unsafe { content.as_ref() }) else {
@@ -536,6 +639,7 @@ mod macos {
 
         /// Capture the primary screen and return encoded image data.
         pub async fn capture_screenshot(format: ImageFormat) -> Result<Vec<u8>, Error> {
+            require_screen_capture_access()?;
             let (tx, rx) = oneshot::channel::<Result<Vec<u8>, Error>>();
             let sender: ScreenshotSender = Arc::new(Mutex::new(Some(tx)));
             {
@@ -567,12 +671,9 @@ mod macos {
                                         } else {
                                             // SAFETY: `error` is non-null and
                                             // valid for the callback.
-                                            let message = unsafe { &*error }
-                                                .localizedDescription()
-                                                .to_string();
-                                            Err(Error::Platform(format!(
-                                                "SCScreenshotManager: {message}"
-                                            )))
+                                            Err(capture_error("SCScreenshotManager", unsafe {
+                                                &*error
+                                            }))
                                         };
                                         answer(&sender, result);
                                     },
@@ -611,9 +712,8 @@ mod macos {
                 };
                 // The API retains its copy of the block; the local dies here.
             }
-            rx.await.map_err(|_| {
-                Error::Platform("SCShareableContent completion was dropped before replying".into())
-            })?
+            rx.await
+                .map_err(|_| dropped_completion("SCShareableContent"))?
         }
     }
 
@@ -806,7 +906,10 @@ mod macos {
             SCShareableContent, SCStream, SCStreamDelegate, SCStreamOutput, SCStreamOutputType,
         };
 
-        use super::sck::{filter_and_config, find_display};
+        use super::sck::{
+            capture_error, dropped_completion, filter_and_config, find_display,
+            require_screen_capture_access,
+        };
         use crate::Error;
 
         /// Latest captured frame metadata plus its retained `IOSurface`.
@@ -960,10 +1063,7 @@ mod macos {
                 } {
                     reply_start(
                         sender,
-                        Err(Error::Platform(format!(
-                            "SCStream addStreamOutput: {}",
-                            error.localizedDescription()
-                        ))),
+                        Err(capture_error("SCStream addStreamOutput", &error)),
                     );
                     return;
                 }
@@ -976,8 +1076,7 @@ mod macos {
                         } else {
                             // SAFETY: `error` is non-null and valid for the
                             // duration of the callback.
-                            let message = unsafe { &*error }.localizedDescription().to_string();
-                            Err(Error::Platform(format!("SCStream startCapture: {message}")))
+                            Err(capture_error("SCStream startCapture", unsafe { &*error }))
                         };
                         if result.is_ok()
                             && let Some(capturer) = capturer.load()
@@ -1006,10 +1105,9 @@ mod macos {
                         if !error.is_null() {
                             // SAFETY: `error` is non-null and valid for the
                             // duration of the callback.
-                            let message = unsafe { &*error }.localizedDescription().to_string();
                             reply_start(
                                 &sender,
-                                Err(Error::Platform(format!("SCShareableContent: {message}"))),
+                                Err(capture_error("SCShareableContent", unsafe { &*error })),
                             );
                             return;
                         }
@@ -1081,6 +1179,7 @@ mod macos {
             target_fps: u32,
             show_cursor: bool,
         ) -> Result<Retained<ScreenStreamCapturer>, Error> {
+            require_screen_capture_access()?;
             let capturer = ScreenStreamCapturer::alloc_new();
             let (tx, rx) = oneshot::channel::<Result<(), Error>>();
             capturer.start(
@@ -1089,9 +1188,8 @@ mod macos {
                 show_cursor,
                 Arc::new(Mutex::new(Some(tx))),
             );
-            rx.await.map_err(|_| {
-                Error::Platform("screen stream start completion was dropped before replying".into())
-            })??;
+            rx.await
+                .map_err(|_| dropped_completion("SCShareableContent"))??;
             Ok(capturer)
         }
     }

@@ -6,7 +6,7 @@
 //! and Android APIs take the path as a Unicode string.
 
 use std::path::Path;
-#[cfg(any(target_os = "ios", target_os = "android", all(test, unix)))]
+#[cfg(any(target_vendor = "apple", target_os = "android", all(test, unix)))]
 use std::path::PathBuf;
 
 use crate::error::ClipboardError;
@@ -25,9 +25,9 @@ pub fn not_absolute(path: &Path) -> ClipboardError {
 ///
 /// [`ClipboardError::Encode`] when a path is not absolute or not Unicode.
 ///
-/// Only the iOS and Android backends call this, so its tests run on Unix
+/// Only the Apple and Android backends call this, so its tests run on Unix
 /// hosts, where their paths are absolute.
-#[cfg(any(target_os = "ios", target_os = "android", all(test, unix)))]
+#[cfg(any(target_vendor = "apple", target_os = "android", all(test, unix)))]
 pub fn unicode_paths(paths: &[PathBuf]) -> Result<Vec<String>, ClipboardError> {
     paths
         .iter()

@@ -362,7 +362,6 @@ wl-clipboard-rs = "0.9.5"
 rustix = "1.1"
 tempfile = { version = "3.27", default-features = false }
 x11rb = "0.14"
-clipboard-rs = { version = "0.3", features = ["image"] }
 wayland-sys = { version = "0.31.11", features = ["dlopen"] }
 xcap = "0.9.10"
 notify-rust = "4"

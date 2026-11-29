@@ -226,9 +226,9 @@ impl Frame {
     /// The clock each platform reads: on Apple platforms the sample
     /// buffer's presentation time (the capture session's synchronization
     /// clock, host time); on Android the image's sensor timestamp, the
-    /// start of exposure; on Windows and Linux the moment the capture
-    /// thread receives the frame from the driver, because nokhwa reports no
-    /// capture time.
+    /// start of exposure; on Linux `v4l2_buffer.timestamp` in
+    /// `CLOCK_MONOTONIC`; on Windows `IMFSample::GetSampleTime` in
+    /// Media Foundation's 100-nanosecond monotonic clock.
     #[must_use]
     pub const fn timestamp(&self) -> Duration {
         self.timestamp

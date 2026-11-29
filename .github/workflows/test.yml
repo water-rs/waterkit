@@ -168,10 +168,11 @@ jobs:
             runtime, devices = runtimes.max_by { |runtime, _| Gem::Version.new(runtime[/iOS-(.*)\z/, 1].tr("-", ".")) }
             abort("no iOS simulator runtime") unless runtime
             iphones = devices.select { |device| device["isAvailable"] && device["name"].include?("iPhone") }
-            device = iphones.find { |candidate| candidate["state"] == "Shutdown" } || iphones.first
+            device = iphones.find { |candidate| candidate["state"] == "Booted" } || iphones.find { |candidate| candidate["state"] == "Shutdown" } || iphones.first
             abort("no available iPhone simulator on #{runtime}") unless device
             puts "#{device["udid"]} #{device["state"]} #{runtime}"')
           echo "Using $SIMULATOR_ID on $SIMULATOR_RUNTIME"
+          echo "WATERKIT_SIMULATOR_UDID=$SIMULATOR_ID" >> "$GITHUB_ENV"
           if [ "$SIMULATOR_STATE" != "Booted" ]; then
             xcrun simctl boot "$SIMULATOR_ID"
           fi

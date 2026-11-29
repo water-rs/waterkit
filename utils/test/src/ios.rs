@@ -55,6 +55,17 @@ const REPORT_PATH: &str = "Documents/waterkit-test-reports/waterkit-test-report.
 /// in turn with 15 s for each (an iPhone 16 Pro has four).
 const RUN_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Environment variable pinning the simulator UDID the harness targets.
+///
+/// When set, the harness binds to that exact simulator instead of discovering
+/// a single booted device and re-boots it (after printing diagnostics) if
+/// `CoreSimulator` shut it down while Cargo or Xcode was building.
+const SIMULATOR_UDID_ENV: &str = "WATERKIT_SIMULATOR_UDID";
+
+/// How long booting a simulator and waiting on `simctl bootstatus -b` may
+/// take.
+const SIMULATOR_BOOT_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// Arguments of `waterkit-test ios`.
 #[derive(clap::Args)]
 pub struct IosArgs {
@@ -94,7 +105,7 @@ pub fn run(args: IosArgs) -> Result<()> {
     let feature = harness_feature(&args.crate_path)?;
 
     match args.device {
-        None => run_on(&root, feature, &Simulator::booted()?),
+        None => run_on(&root, feature, &Simulator::select()?),
         Some(DeviceArgs {
             device,
             team,
@@ -646,54 +657,222 @@ impl fmt::Display for Diagnostics {
     }
 }
 
+/// Outcome of resolving which simulator to run on from `simctl`'s device list
+/// and an optional pinned UDID.
+#[derive(Debug, PartialEq, Eq)]
+enum SelectedSimulator<'a> {
+    /// Target simulator is already booted.
+    Booted(&'a SimulatorDevice),
+    /// Pinned simulator exists, but left the `Booted` state and must be
+    /// re-booted before running.
+    NeedsBoot(&'a SimulatorDevice),
+}
+
+/// Resolves the target simulator from `devices` and an optional `pinned_udid`.
+fn select_simulator<'a>(
+    devices: &'a [SimulatorDevice],
+    pinned_udid: Option<&str>,
+) -> Result<SelectedSimulator<'a>> {
+    if let Some(udid) = pinned_udid {
+        let device = devices
+            .iter()
+            .find(|device| device.udid == udid)
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "pinned simulator {udid} (from {SIMULATOR_UDID_ENV}) does not exist\n\n{}",
+                    Diagnostics::gather(devices)
+                )
+            })?;
+        return if device.is_booted() {
+            Ok(SelectedSimulator::Booted(device))
+        } else {
+            Ok(SelectedSimulator::NeedsBoot(device))
+        };
+    }
+
+    let booted: Vec<_> = devices.iter().filter(|device| device.is_booted()).collect();
+    match booted.as_slice() {
+        [device] => Ok(SelectedSimulator::Booted(device)),
+        [] => eyre::bail!(
+            "no simulator is booted; boot one first\n\n{}",
+            Diagnostics::gather(devices)
+        ),
+        many => eyre::bail!(
+            "more than one simulator is booted ({}); keep exactly one booted or set \
+             {SIMULATOR_UDID_ENV}",
+            many.iter()
+                .map(|device| device.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Whether `simctl` stderr indicates the simulator daemon or `launchd_sim`
+/// died or shut down underneath the command.
+fn is_simulator_ipc_crash(stderr: &str) -> bool {
+    stderr.contains("NSMachErrorDomain")
+        || stderr.contains("(ipc/mig) server died")
+        || stderr.contains("No devices are booted")
+        || stderr.contains("current state: Shutdown")
+}
+
 /// The simulator the suite runs on, selected by UDID. `xcodebuild test` needs
-/// an unambiguous destination, so exactly one simulator is booted when the
-/// run starts.
+/// an unambiguous destination, so either `WATERKIT_SIMULATOR_UDID` pins one or
+/// exactly one simulator is booted when the run starts.
 struct Simulator {
     udid: String,
 }
 
 impl Simulator {
-    /// Selects the one simulator that is booted now, before the build starts.
-    fn booted() -> Result<Self> {
+    /// Selects the simulator pinned by `WATERKIT_SIMULATOR_UDID`, or the one
+    /// simulator that is booted now, before the build starts.
+    fn select() -> Result<Self> {
+        let pinned_udid = std::env::var(SIMULATOR_UDID_ENV)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
         let devices = simulators()?;
-        let booted: Vec<_> = devices.iter().filter(|device| device.is_booted()).collect();
-        match booted.as_slice() {
-            [device] => Ok(Self {
+        match select_simulator(&devices, pinned_udid.as_deref())? {
+            SelectedSimulator::Booted(device) => Ok(Self {
                 udid: device.udid.clone(),
             }),
-            [] => eyre::bail!(
-                "no simulator is booted; boot one first\n\n{}",
-                Diagnostics::gather(&devices)
-            ),
-            many => eyre::bail!(
-                "more than one simulator is booted ({}); keep exactly one booted",
-                many.iter()
-                    .map(|device| device.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            SelectedSimulator::NeedsBoot(device) => {
+                warn!(
+                    "pinned simulator {} ({}) is {} before the harness started; re-booting it\n\n{}",
+                    device.name,
+                    device.udid,
+                    device.state,
+                    Diagnostics::gather(&devices)
+                );
+                let simulator = Self {
+                    udid: device.udid.clone(),
+                };
+                simulator.boot_and_wait(&device.state)?;
+                Ok(simulator)
+            }
         }
     }
 
-    /// Fails when the selected simulator left the booted state after it was
-    /// selected, naming the state it is in now.
-    fn check_booted(&self) -> Result<()> {
+    /// Collects current simulator diagnostics, preserving any `simctl list`
+    /// error as text so boot failures always carry context.
+    fn current_diagnostics() -> String {
+        simulators().map_or_else(
+            |error| format!("simctl list failed: {error:#}"),
+            |devices| Diagnostics::gather(&devices).to_string(),
+        )
+    }
+
+    /// Boots this simulator (unless already booting) and waits for
+    /// `simctl bootstatus -b` to confirm it is ready.
+    fn boot_and_wait(&self, current_state: &str) -> Result<()> {
+        if current_state != "Booted" && current_state != "Booting" {
+            let mut boot = Command::new("xcrun");
+            boot.args(["simctl", "boot", &self.udid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let output = run_with_timeout(boot, SIMULATOR_BOOT_TIMEOUT, "boot the iOS simulator")?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if !stderr.contains("current state: Booted")
+                    && !stderr.contains("current state: Booting")
+                {
+                    eyre::bail!(
+                        "simctl boot {} failed: {}\n\n{}",
+                        self.udid,
+                        stderr.trim(),
+                        Self::current_diagnostics()
+                    );
+                }
+            }
+        }
+
+        let mut status = Command::new("xcrun");
+        status
+            .args(["simctl", "bootstatus", &self.udid, "-b"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = run_with_timeout(
+            status,
+            SIMULATOR_BOOT_TIMEOUT,
+            "wait for the iOS simulator to finish booting",
+        )?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eyre::bail!(
+                "simctl bootstatus {} -b failed: {}\n\n{}",
+                self.udid,
+                stderr.trim(),
+                Self::current_diagnostics()
+            );
+        }
+
         let devices = simulators()?;
         let device = devices
             .iter()
             .find(|device| device.udid == self.udid)
-            .ok_or_else(|| eyre::eyre!("simulator {} no longer exists", self.udid))?;
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "simulator {} no longer exists after boot\n\n{}",
+                    self.udid,
+                    Diagnostics::gather(&devices)
+                )
+            })?;
         if !device.is_booted() {
             eyre::bail!(
-                "simulator {} ({}) was booted when the run started and is now {}\n\n{}",
+                "simulator {} ({}) is still {} after simctl bootstatus -b\n\n{}",
                 device.name,
                 self.udid,
                 device.state,
                 Diagnostics::gather(&devices)
             );
         }
+        info!(
+            "Simulator {} ({}) is booted and ready",
+            device.name, self.udid
+        );
         Ok(())
+    }
+
+    /// Ensures the selected simulator is booted, logging full diagnostics and
+    /// re-booting it if `CoreSimulator` shut it down underneath the build.
+    fn ensure_booted(&self) -> Result<()> {
+        let devices = simulators()?;
+        let device = devices
+            .iter()
+            .find(|device| device.udid == self.udid)
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "simulator {} no longer exists\n\n{}",
+                    self.udid,
+                    Diagnostics::gather(&devices)
+                )
+            })?;
+        if device.is_booted() {
+            return Ok(());
+        }
+        warn!(
+            "simulator {} ({}) left the Booted state and is now {}; re-booting it\n\n{}",
+            device.name,
+            self.udid,
+            device.state,
+            Diagnostics::gather(&devices)
+        );
+        self.boot_and_wait(&device.state)
+    }
+
+    /// Installs `app` on the simulator, returning stderr on failure.
+    fn run_install(&self, app: &Path) -> Result<std::process::Output> {
+        let mut command = Command::new("xcrun");
+        command
+            .args(["simctl", "install", &self.udid])
+            .arg(app)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        run_with_timeout(command, SIMULATOR_BOOT_TIMEOUT, "install the harness app")
     }
 
     /// The path of the harness app's data container on the simulator, while
@@ -732,7 +911,7 @@ impl Destination for Simulator {
     }
 
     fn specifier(&self) -> Result<String> {
-        self.check_booted()?;
+        self.ensure_booted()?;
         Ok(format!("platform=iOS Simulator,id={}", self.udid))
     }
 
@@ -746,15 +925,51 @@ impl Destination for Simulator {
     /// `test-without-building` replacing it. A stale report from an earlier
     /// run is removed so only this run's file can come back.
     fn prepare(&self, feature: &str, products: &TestProducts) -> Result<()> {
-        self.check_booted()?;
+        self.ensure_booted()?;
         let app = products.root.join("Products/WaterKitTest.app");
-        let status = Command::new("xcrun")
-            .args(["simctl", "install", &self.udid])
-            .arg(&app)
-            .status()
-            .context("Failed to install the harness app")?;
-        if !status.success() {
-            eyre::bail!("simctl install {} failed", app.display());
+        let output = self.run_install(&app)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let devices = simulators()?;
+            let left_booted = devices
+                .iter()
+                .find(|device| device.udid == self.udid)
+                .is_none_or(|device| !device.is_booted());
+            if left_booted || is_simulator_ipc_crash(&stderr) {
+                warn!(
+                    "simctl install {} failed because simulator {} lost its session ({}); \
+                     re-booting and retrying once\n\n{}",
+                    app.display(),
+                    self.udid,
+                    stderr.trim(),
+                    Diagnostics::gather(&devices)
+                );
+                if !left_booted {
+                    let _ = Command::new("xcrun")
+                        .args(["simctl", "shutdown", &self.udid])
+                        .status();
+                }
+                self.boot_and_wait("Shutdown")?;
+                let retry = self.run_install(&app)?;
+                if !retry.status.success() {
+                    let retry_stderr = String::from_utf8_lossy(&retry.stderr);
+                    let retry_devices = simulators()?;
+                    eyre::bail!(
+                        "simctl install {} failed after re-booting {}: {}\n\n{}",
+                        app.display(),
+                        self.udid,
+                        retry_stderr.trim(),
+                        Diagnostics::gather(&retry_devices)
+                    );
+                }
+            } else {
+                eyre::bail!(
+                    "simctl install {} failed: {}\n\n{}",
+                    app.display(),
+                    stderr.trim(),
+                    Diagnostics::gather(&devices)
+                );
+            }
         }
 
         if matches!(feature, "full" | "location" | "permission") {
@@ -1170,7 +1385,10 @@ fn remote_word(word: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Diagnostics, SimctlList, app_link_flags, newest_files, read_tail, remote_word};
+    use super::{
+        Diagnostics, SIMULATOR_UDID_ENV, SelectedSimulator, SimctlList, app_link_flags,
+        is_simulator_ipc_crash, newest_files, read_tail, remote_word, select_simulator,
+    };
 
     const LIST: &str = r#"{"devices": {
         "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
@@ -1180,6 +1398,12 @@ mod tests {
             {"udid": "W", "name": "Watch", "state": "Shutdown"}
         ]}}"#;
 
+    const MULTI_LIST: &str = r#"{"devices": {
+        "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+            {"udid": "A", "name": "iPhone 18 Pro", "state": "Booted", "isAvailable": true},
+            {"udid": "B", "name": "iPhone 18", "state": "Booted", "isAvailable": true}
+        ]}}"#;
+
     #[test]
     fn parses_simctl_list() {
         let devices = SimctlList::parse(LIST.as_bytes()).unwrap();
@@ -1187,6 +1411,53 @@ mod tests {
         assert!(devices[0].is_ios() && !devices[1].is_ios());
         assert!(SimctlList::parse(b"{}").is_err());
         assert!(SimctlList::parse(br#"{"devices": {"r": [{"udid": "A"}]}}"#).is_err());
+    }
+
+    #[test]
+    fn selects_pinned_simulator_in_booted_or_shutdown_state() {
+        let devices = SimctlList::parse(LIST.as_bytes()).unwrap();
+        assert_eq!(
+            select_simulator(&devices, Some("A")).unwrap(),
+            SelectedSimulator::NeedsBoot(&devices[0])
+        );
+
+        let multi = SimctlList::parse(MULTI_LIST.as_bytes()).unwrap();
+        assert_eq!(
+            select_simulator(&multi, Some("B")).unwrap(),
+            SelectedSimulator::Booted(&multi[1])
+        );
+
+        let missing = select_simulator(&devices, Some("MISSING")).unwrap_err();
+        let message = missing.to_string();
+        assert!(message.contains("pinned simulator MISSING"), "{message}");
+        assert!(message.contains(SIMULATOR_UDID_ENV), "{message}");
+    }
+
+    #[test]
+    fn discovers_single_booted_simulator_without_pin() {
+        let shutdown = SimctlList::parse(LIST.as_bytes()).unwrap();
+        let none = select_simulator(&shutdown, None).unwrap_err().to_string();
+        assert!(none.contains("no simulator is booted"), "{none}");
+
+        let multi = SimctlList::parse(MULTI_LIST.as_bytes()).unwrap();
+        let many = select_simulator(&multi, None).unwrap_err().to_string();
+        assert!(many.contains("more than one simulator is booted"), "{many}");
+        assert!(many.contains(SIMULATOR_UDID_ENV), "{many}");
+    }
+
+    #[test]
+    fn detects_simulator_ipc_crash_messages() {
+        assert!(is_simulator_ipc_crash(
+            "An error was encountered processing the command (domain=NSMachErrorDomain, code=-308):\n\
+             The operation couldn’t be completed. (Mach error -308 - (ipc/mig) server died)"
+        ));
+        assert!(is_simulator_ipc_crash("No devices are booted."));
+        assert!(is_simulator_ipc_crash(
+            "Unable to install in current state: Shutdown"
+        ));
+        assert!(!is_simulator_ipc_crash(
+            "The bundle identifier is missing from Info.plist"
+        ));
     }
 
     #[test]

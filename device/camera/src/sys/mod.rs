@@ -22,7 +22,7 @@ pub use apple::CameraInner;
 #[cfg(target_os = "android")]
 pub use android::CameraInner;
 
-// Desktop (Windows, Linux) - use nokhwa
+// Desktop (Windows, Linux) - V4L2 on Linux, Media Foundation on Windows
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use desktop::CameraInner;
 

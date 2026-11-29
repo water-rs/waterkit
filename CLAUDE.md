@@ -192,7 +192,7 @@ written justification.
 ## Key Dependencies
 
 - **Async**: `futures`, `async-channel`, `tokio` (tests)
-- **Multimedia**: `rodio`, `cpal`, `wgpu`, `nokhwa`, `mp4`, `media-codec`
+- **Multimedia**: `rodio`, `cpal`, `wgpu`, `mp4`, `media-codec`
 - **Apple objc2 bindings**: `objc2`, `objc2-foundation`, `objc2-core-media`, etc.
 
 No dependency, direct or transitive, comes from the Tauri project (crates published by tauri-apps); the capability is implemented in waterkit instead.

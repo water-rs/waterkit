@@ -1,4 +1,5 @@
-//! Desktop camera implementation using nokhwa.
+//! Desktop camera implementation using V4L2 on Linux and Media Foundation on
+//! Windows.
 //!
 //! Desktop cameras don't support professional controls (ISO, focus, etc.).
 //! The camera runs in the uncompressed format closest to the requested
@@ -8,11 +9,25 @@
 //! uploads as `Rgb`. Each frame's planes are uploaded into textures created
 //! for it, and desktop frames are always upright.
 //!
+//! Frame timestamps come from each platform's monotonic capture clock
+//! (`v4l2_buffer.timestamp` in `CLOCK_MONOTONIC` on Linux,
+//! `IMFSample::GetSampleTime` in 100-nanosecond ticks on Windows) mapped
+//! through [`crate::clock::StreamClock`].
+//!
 //! Video recording runs the capture stream through `waterkit-codec` and
 //! `waterkit-video-container` on a dedicated worker thread; raw recording
 //! writes uncompressed WKRV version 2 RGBA8 frames.
 
+#[cfg(target_os = "linux")]
+mod linux;
 mod recording;
+#[cfg(target_os = "windows")]
+mod windows;
+
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "windows")]
+use windows as platform;
 
 use crate::upload::{CpuPlanes, FrameUploader, nv12_len};
 use crate::{
@@ -21,30 +36,75 @@ use crate::{
     Orientation, Photo, RawPhoto, RawVideoFormat, Resolution, StabilizationMode, TransferFunction,
     VideoColorInfo,
 };
-use nokhwa::Camera as NokhwaCamera;
-use nokhwa::pixel_format::RgbAFormat;
-use nokhwa::utils::{
-    CameraFormat as NokhwaCameraFormat, CameraIndex, FrameFormat as NokhwaFrameFormat,
-    RequestedFormat, RequestedFormatType,
-};
 use recording::RecordingSession;
+use std::borrow::Cow;
+use std::fmt;
 use std::num::NonZeroU8;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// Pixel formats the desktop backends negotiate with cameras.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PixelFormat {
+    /// Biplanar 4:2:0 `NV12`.
+    Nv12,
+    /// Packed 4:2:2 `YUYV` (`YUY2`).
+    Yuyv,
+    /// Motion JPEG (`MJPG`), decoded on the CPU to `RGBA8`.
+    Mjpeg,
+}
+
+impl fmt::Display for PixelFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Nv12 => f.write_str("NV12"),
+            Self::Yuyv => f.write_str("YUYV"),
+            Self::Mjpeg => f.write_str("MJPEG"),
+        }
+    }
+}
+
+/// One advertised camera stream mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CameraMode {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub frame_rate: u32,
+}
+
+/// Negotiated stream properties returned by the platform backend when a camera
+/// opens on the capture thread.
+pub(super) struct OpenedStream {
+    pub resolution: Resolution,
+    pub frame_rate: u32,
+    pub source_color: VideoColorInfo,
+    pub offered_resolutions: Vec<Resolution>,
+    pub offered_frame_rates: Vec<u32>,
+}
+
+/// One frame returned by the platform backend, carrying its monotonic capture
+/// clock reading before `StreamClock` rebasing.
+pub(super) struct CapturedSample {
+    pub pixels: CapturedPixels,
+    pub color: VideoColorInfo,
+    pub width: u32,
+    pub height: u32,
+    pub capture_time: Duration,
+}
 
 /// Frame formats the desktop backend runs a camera in, most preferred first:
 /// the uncompressed formats upload as they are, MJPEG needs a decode.
-const DELIVERED_FORMATS: [NokhwaFrameFormat; 3] = [
-    NokhwaFrameFormat::NV12,
-    NokhwaFrameFormat::YUYV,
-    NokhwaFrameFormat::MJPEG,
-];
+pub(super) const DELIVERED_FORMATS: [PixelFormat; 3] =
+    [PixelFormat::Nv12, PixelFormat::Yuyv, PixelFormat::Mjpeg];
 
-/// nokhwa exposes no UVC colour-matching descriptor, so the UVC 1.5 default
-/// (BT.709 primaries and transfer, SMPTE 170M matrix, video range) applies.
-const UVC_YCBCR_COLOR: VideoColorInfo = VideoColorInfo {
+/// Default UVC 1.5 YCbCr colour description (BT.709 primaries and transfer,
+/// SMPTE 170M matrix, video range) used when a driver leaves colour fields
+/// unspecified.
+pub(super) const UVC_YCBCR_COLOR: VideoColorInfo = VideoColorInfo {
     matrix: MatrixCoefficients::Bt601,
     primaries: ColorPrimaries::Bt709,
     transfer: TransferFunction::Sdr,
@@ -54,7 +114,7 @@ const UVC_YCBCR_COLOR: VideoColorInfo = VideoColorInfo {
 };
 
 /// MJPEG frames are JFIF (BT.601 full range) decoded to sRGB R'G'B'.
-const JFIF_RGB_COLOR: VideoColorInfo = VideoColorInfo {
+pub(super) const JFIF_RGB_COLOR: VideoColorInfo = VideoColorInfo {
     matrix: MatrixCoefficients::Bt601,
     primaries: ColorPrimaries::Bt709,
     transfer: TransferFunction::Sdr,
@@ -63,17 +123,210 @@ const JFIF_RGB_COLOR: VideoColorInfo = VideoColorInfo {
     dolby_vision: false,
 };
 
-const fn source_color(format: NokhwaFrameFormat) -> Option<VideoColorInfo> {
+#[cfg(test)]
+const fn default_source_color(format: PixelFormat) -> VideoColorInfo {
     match format {
-        NokhwaFrameFormat::NV12 | NokhwaFrameFormat::YUYV => Some(UVC_YCBCR_COLOR),
-        NokhwaFrameFormat::MJPEG => Some(JFIF_RGB_COLOR),
-        _ => None,
+        PixelFormat::Nv12 | PixelFormat::Yuyv => UVC_YCBCR_COLOR,
+        PixelFormat::Mjpeg => JFIF_RGB_COLOR,
     }
 }
 
+/// Copies an NV12 frame with row stride `stride` into a tightly packed NV12
+/// buffer.
+pub(super) fn repack_nv12(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Result<Vec<u8>, CameraError> {
+    let y_row = width as usize;
+    let uv_row = width.div_ceil(2) as usize * 2;
+    let uv_rows = height.div_ceil(2) as usize;
+    if stride < y_row || stride < uv_row {
+        return Err(CameraError::CaptureFailed(format!(
+            "NV12 stride {stride} is narrower than {width}x{height}"
+        )));
+    }
+    let expected = nv12_len(width, height);
+    if stride == y_row && stride == uv_row {
+        if data.len() < expected {
+            return Err(CameraError::CaptureFailed(format!(
+                "{width}x{height} NV12 frame holds {} bytes, its layout needs {expected}",
+                data.len()
+            )));
+        }
+        return Ok(data[..expected].to_vec());
+    }
+    let required = stride.saturating_mul(height as usize + uv_rows);
+    if data.len() < required {
+        return Err(CameraError::CaptureFailed(format!(
+            "{width}x{height} strided NV12 frame (stride {stride}) holds {} bytes, needs {required}",
+            data.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(expected);
+    for row in 0..height as usize {
+        let start = row * stride;
+        out.extend_from_slice(&data[start..start + y_row]);
+    }
+    for row in 0..uv_rows {
+        let start = (height as usize + row) * stride;
+        out.extend_from_slice(&data[start..start + uv_row]);
+    }
+    Ok(out)
+}
+
+/// Copies a packed YUYV (`YUY2`) frame with row stride `stride` into a tightly
+/// packed buffer.
+pub(super) fn repack_yuyv(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Result<Vec<u8>, CameraError> {
+    let row_bytes = width as usize * 2;
+    if stride < row_bytes {
+        return Err(CameraError::CaptureFailed(format!(
+            "YUYV stride {stride} is narrower than {row_bytes} bytes"
+        )));
+    }
+    let expected = row_bytes.saturating_mul(height as usize);
+    if stride == row_bytes {
+        if data.len() < expected {
+            return Err(CameraError::CaptureFailed(format!(
+                "{width}x{height} YUYV frame holds {} bytes, its layout needs {expected}",
+                data.len()
+            )));
+        }
+        return Ok(data[..expected].to_vec());
+    }
+    let required = stride.saturating_mul(height as usize);
+    if data.len() < required {
+        return Err(CameraError::CaptureFailed(format!(
+            "{width}x{height} strided YUYV frame (stride {stride}) holds {} bytes, needs {required}",
+            data.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(expected);
+    for row in 0..height as usize {
+        let start = row * stride;
+        out.extend_from_slice(&data[start..start + row_bytes]);
+    }
+    Ok(out)
+}
+
+/// Standard ITU-T T.81 Annex K (Tables K.3–K.6) DHT marker segment (`0xFF 0xC4`,
+/// length `0x01A2` = 418 bytes, 420 bytes total). UVC MJPEG cameras routinely
+/// omit Huffman tables from each frame and rely on these fixed tables.
+#[rustfmt::skip]
+const MJPEG_STANDARD_DHT: [u8; 420] = [
+    0xFF, 0xC4, 0x01, 0xA2,
+    // Table K.3: DC luminance (Tc=0, Th=0).
+    0x00,
+    0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+    // Table K.5: AC luminance (Tc=1, Th=0).
+    0x10,
+    0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7D,
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+    0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5,
+    0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2,
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA,
+    // Table K.4: DC chrominance (Tc=0, Th=1).
+    0x01,
+    0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+    // Table K.6: AC chrominance (Tc=1, Th=1).
+    0x11,
+    0x00, 0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77,
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52, 0xF0,
+    0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26,
+    0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5,
+    0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3,
+    0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA,
+    0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA,
+];
+
+fn inject_mjpeg_dht_if_missing(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Cow::Borrowed(bytes);
+    }
+    let mut pos = 2;
+    while pos + 1 < bytes.len() {
+        if bytes[pos] != 0xFF {
+            return Cow::Borrowed(bytes);
+        }
+        let marker_start = pos;
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return Cow::Borrowed(bytes);
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        match marker {
+            // SOS reached without DHT: insert the standard MJPEG DHT segment.
+            0xDA => {
+                let mut patched = Vec::with_capacity(bytes.len() + MJPEG_STANDARD_DHT.len());
+                patched.extend_from_slice(&bytes[..marker_start]);
+                patched.extend_from_slice(&MJPEG_STANDARD_DHT);
+                patched.extend_from_slice(&bytes[marker_start..]);
+                return Cow::Owned(patched);
+            }
+            // Standalone markers carry no length payload.
+            0x01 | 0xD0..=0xD8 => {}
+            // DHT already present, EOI, or stuffed byte: leave untouched.
+            0xC4 | 0x00 | 0xD9 => return Cow::Borrowed(bytes),
+            _ => {
+                if pos + 2 > bytes.len() {
+                    return Cow::Borrowed(bytes);
+                }
+                let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+                if seg_len < 2 || pos + seg_len > bytes.len() {
+                    return Cow::Borrowed(bytes);
+                }
+                pos += seg_len;
+            }
+        }
+    }
+    Cow::Borrowed(bytes)
+}
+
+/// Decodes a compressed MJPEG frame into tightly packed `RGBA8` pixels.
+pub(super) fn decode_mjpeg(
+    bytes: &[u8],
+    expected_width: u32,
+    expected_height: u32,
+) -> Result<Vec<u8>, CameraError> {
+    let jpeg = inject_mjpeg_dht_if_missing(bytes);
+    let image = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+        .map_err(|error| CameraError::CaptureFailed(format!("MJPEG frame decode: {error}")))?
+        .into_rgba8();
+    if image.width() != expected_width || image.height() != expected_height {
+        return Err(CameraError::CaptureFailed(format!(
+            "MJPEG frame decoded as {}x{}, expected {expected_width}x{expected_height}",
+            image.width(),
+            image.height()
+        )));
+    }
+    Ok(image.into_raw())
+}
+
 /// One captured frame in the layout the camera delivered, timestamped on the
-/// stream's capture clock: nokhwa reports no capture time, so the reading is
-/// the moment the capture thread receives the frame from the driver.
+/// stream's hardware monotonic capture clock.
 pub(super) struct RawFrame {
     pixels: CapturedPixels,
     color: VideoColorInfo,
@@ -93,50 +346,6 @@ pub(super) enum CapturedPixels {
 }
 
 impl RawFrame {
-    /// Reads one nokhwa buffer, checking that its size matches its layout.
-    fn capture(buffer: &nokhwa::Buffer, timestamp: Duration) -> Result<Self, CameraError> {
-        let width = buffer.resolution().width();
-        let height = buffer.resolution().height();
-        let pixels = width as usize * height as usize;
-        let source_format = buffer.source_frame_format();
-        let color = source_color(source_format).ok_or_else(|| {
-            CameraError::CaptureFailed(format!(
-                "camera delivered {source_format} frames, which the stream was not opened for"
-            ))
-        })?;
-        let (data, expected) = match source_format {
-            NokhwaFrameFormat::NV12 => (
-                CapturedPixels::Nv12(buffer.buffer().to_vec()),
-                nv12_len(width, height),
-            ),
-            NokhwaFrameFormat::YUYV => (CapturedPixels::Yuyv(buffer.buffer().to_vec()), pixels * 2),
-            NokhwaFrameFormat::MJPEG => {
-                let image = buffer.decode_image::<RgbAFormat>().map_err(|error| {
-                    CameraError::CaptureFailed(format!("MJPEG frame decode: {error}"))
-                })?;
-                (CapturedPixels::Rgba(image.into_raw()), pixels * 4)
-            }
-            other => {
-                return Err(CameraError::CaptureFailed(format!(
-                    "camera delivered {other} frames, which the stream was not opened for"
-                )));
-            }
-        };
-        let len = data.bytes().len();
-        if len != expected {
-            return Err(CameraError::CaptureFailed(format!(
-                "{width}x{height} frame holds {len} bytes, its layout needs {expected}"
-            )));
-        }
-        Ok(Self {
-            pixels: data,
-            color,
-            width,
-            height,
-            timestamp,
-        })
-    }
-
     fn upload(&self, uploader: &FrameUploader) -> Frame {
         let planes = match &self.pixels {
             CapturedPixels::Nv12(data) => CpuPlanes::Nv12 { data },
@@ -208,37 +417,29 @@ impl RawFrame {
     }
 }
 
-impl CapturedPixels {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Nv12(data) | Self::Yuyv(data) | Self::Rgba(data) => data,
-        }
-    }
-}
-
 /// The delivered format closest to the request: nearest resolution first,
 /// then nearest frame rate, then the format least work to upload.
-fn choose_format(
-    formats: &[NokhwaCameraFormat],
+pub(super) fn choose_format(
+    formats: &[CameraMode],
     resolution: Resolution,
     frame_rate: u32,
-) -> Option<NokhwaCameraFormat> {
+) -> Option<CameraMode> {
     formats
         .iter()
-        .filter_map(|format| {
+        .filter_map(|mode| {
             let preference = DELIVERED_FORMATS
                 .iter()
-                .position(|delivered| *delivered == format.format())?;
-            let resolution_distance = format.width().abs_diff(resolution.width)
-                + format.height().abs_diff(resolution.height);
-            let frame_rate_distance = format.frame_rate().abs_diff(frame_rate);
+                .position(|delivered| *delivered == mode.format)?;
+            let resolution_distance =
+                mode.width.abs_diff(resolution.width) + mode.height.abs_diff(resolution.height);
+            let frame_rate_distance = mode.frame_rate.abs_diff(frame_rate);
             Some((
                 (resolution_distance, frame_rate_distance, preference),
-                *format,
+                *mode,
             ))
         })
         .min_by_key(|(key, _)| *key)
-        .map(|(_, format)| format)
+        .map(|(_, mode)| mode)
 }
 
 /// What the capture thread delivers: a frame, or the error that ended the
@@ -259,17 +460,6 @@ pub(super) struct FrameSubscription {
     pub dropped: Arc<AtomicU64>,
 }
 
-/// Wrapper around `NokhwaCamera` that implements Send.
-///
-/// Safety: On Linux, V4L2 backend isn't Send, but we ensure all access
-/// happens through a Mutex on the original thread or via synchronous calls.
-struct SendableCamera(NokhwaCamera);
-
-// SAFETY: We ensure synchronized access through Mutex and only access
-// the camera from where it's safe to do so.
-#[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl Send for SendableCamera {}
-
 pub struct CameraInner {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -280,7 +470,13 @@ pub struct CameraInner {
     /// Registrations travel to the capture thread over this unbounded
     /// channel; the subscriber vector itself is owned by that thread alone.
     subscriber_tx: async_channel::Sender<Subscriber>,
+    /// Populated before the capture thread closes `registration_rx` when a
+    /// capture error terminates the stream, so subscribers created after the
+    /// failure still receive the error instead of an empty stream.
+    terminal_error: Arc<OnceLock<CameraError>>,
     streaming: Arc<AtomicBool>,
+    stop: platform::StopHandle,
+    capture_thread: Option<JoinHandle<()>>,
     frame_rate: u32,
     /// Whether the camera was opened with an analysis output. The captured
     /// CPU pixels are already what an analysis frame carries, so no second
@@ -298,32 +494,22 @@ const PREVIEW_QUEUE: usize = 1;
 /// A recording may lag briefly on scheduler jitter before frames must drop.
 const RECORDING_QUEUE: usize = 4;
 
-fn parse_camera_index(camera_id: &str) -> CameraIndex {
-    camera_id.parse::<u32>().map_or_else(
-        |_| CameraIndex::String(camera_id.to_string()),
-        CameraIndex::Index,
-    )
-}
-
-fn build_desktop_capabilities(
-    detected_resolution: Resolution,
-    config: &CameraConfig,
-) -> Result<CameraCapabilities, CameraError> {
-    let mut resolutions = Vec::with_capacity(4);
-    resolutions.push(detected_resolution);
-    if !resolutions.contains(&config.resolution) {
-        resolutions.push(config.resolution);
-    }
-    if !resolutions.contains(&Resolution::HD) {
-        resolutions.push(Resolution::HD);
-    }
-    if !resolutions.contains(&Resolution::FULL_HD) {
-        resolutions.push(Resolution::FULL_HD);
+fn build_desktop_capabilities(opened: &OpenedStream) -> Result<CameraCapabilities, CameraError> {
+    let mut resolutions = Vec::with_capacity(opened.offered_resolutions.len() + 1);
+    resolutions.push(opened.resolution);
+    for &res in &opened.offered_resolutions {
+        if !resolutions.contains(&res) {
+            resolutions.push(res);
+        }
     }
 
-    let mut frame_rates = vec![config.frame_rate.max(1)];
-    if !frame_rates.contains(&30) {
-        frame_rates.push(30);
+    let mut frame_rates = Vec::with_capacity(opened.offered_frame_rates.len() + 1);
+    let active_fps = opened.frame_rate.max(1);
+    frame_rates.push(active_fps);
+    for &fps in &opened.offered_frame_rates {
+        if fps > 0 && !frame_rates.contains(&fps) {
+            frame_rates.push(fps);
+        }
     }
 
     let capabilities = CameraCapabilities {
@@ -365,62 +551,84 @@ fn fan_out(subscribers: &mut Vec<Subscriber>, frame: &Captured) {
     }
 }
 
+type InitOutcome = Result<(OpenedStream, platform::StopHandle), CameraError>;
+
 fn spawn_capture_thread(
-    camera: Arc<Mutex<SendableCamera>>,
+    camera_id: String,
+    config: CameraConfig,
     registration_rx: async_channel::Receiver<Subscriber>,
+    terminal_error: Arc<OnceLock<CameraError>>,
     streaming: Arc<AtomicBool>,
-) {
-    std::thread::spawn(move || {
-        let clock = crate::clock::StreamClock::new();
-        let mut subscribers: Vec<Subscriber> = Vec::new();
-        while streaming.load(Ordering::SeqCst) {
-            // Pick up subscriptions registered since the last frame.
+    init_tx: async_channel::Sender<InitOutcome>,
+) -> Result<JoinHandle<()>, CameraError> {
+    std::thread::Builder::new()
+        .name("waterkit-camera-capture".into())
+        .spawn(move || {
+            let (capture, opened, stop_handle) =
+                match platform::CaptureDevice::open(&camera_id, &config) {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        let _ = init_tx.try_send(Err(error));
+                        return;
+                    }
+                };
+            if init_tx.try_send(Ok((opened, stop_handle))).is_err() {
+                return;
+            }
+
+            let clock = crate::clock::StreamClock::<Duration>::new();
+            let mut subscribers: Vec<Subscriber> = Vec::new();
+            let mut failure: Option<CameraError> = None;
+            while streaming.load(Ordering::Acquire) {
+                while let Ok(subscriber) = registration_rx.try_recv() {
+                    subscribers.push(subscriber);
+                }
+                match capture.next_frame(&streaming) {
+                    Ok(Some(sample)) => {
+                        while let Ok(subscriber) = registration_rx.try_recv() {
+                            subscribers.push(subscriber);
+                        }
+                        let timestamp = clock.timestamp(sample.capture_time);
+                        let frame = RawFrame {
+                            pixels: sample.pixels,
+                            color: sample.color,
+                            width: sample.width,
+                            height: sample.height,
+                            timestamp,
+                        };
+                        fan_out(&mut subscribers, &Ok(Arc::new(frame)));
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            if let Some(ref error) = failure {
+                let _ = terminal_error.set(error.clone());
+            }
+            // Close the registration channel before draining it so no
+            // `Subscriber` can stay stranded inside `subscriber_tx`'s queue
+            // keeping its `Sender` alive after the capture thread exits.
+            registration_rx.close();
             while let Ok(subscriber) = registration_rx.try_recv() {
                 subscribers.push(subscriber);
             }
-
-            // `frame` blocks until the camera delivers the next frame.
-            let captured = camera
-                .lock()
-                .unwrap()
-                .0
-                .frame()
-                .map_err(|error| CameraError::CaptureFailed(error.to_string()))
-                .and_then(|buffer| RawFrame::capture(&buffer, clock.timestamp(Instant::now())));
-            let failed = captured.is_err();
-            // A failure is delivered as the last item; the subscriptions
-            // close when this thread ends right after it.
-            fan_out(&mut subscribers, &captured.map(Arc::new));
-            if failed {
-                break;
+            if let Some(error) = failure {
+                fan_out(&mut subscribers, &Err(error));
             }
-        }
-
-        let mut guard = camera.lock().unwrap();
-        let _ = guard.0.stop_stream();
-    });
+        })
+        .map_err(|error| {
+            CameraError::StartFailed(format!("failed to spawn capture thread: {error}"))
+        })
 }
 
 impl CameraInner {
     pub fn list() -> Result<Vec<CameraInfo>, CameraError> {
-        let devices = nokhwa::query(nokhwa::utils::ApiBackend::Auto)
-            .map_err(|e| CameraError::EnumerationFailed(e.to_string()))?;
-
-        Ok(devices
-            .into_iter()
-            .map(|d| CameraInfo {
-                id: d.index().to_string(),
-                name: d.human_name(),
-                description: Some(d.description().to_string()),
-                is_front_facing: false, // Desktop cameras don't typically have this info
-            })
-            .collect())
+        platform::list()
     }
 
-    #[allow(
-        clippy::unused_async,
-        reason = "Camera opening is async on mobile backends; the desktop backend keeps the same platform abstraction surface."
-    )]
     pub async fn open(
         camera_id: &str,
         config: CameraConfig,
@@ -431,68 +639,60 @@ impl CameraInner {
         // to run the converter before the camera opens.
         FrameConverter::check_device(&device)?;
         let photo_converter = FrameConverter::new(&device);
-        let index = parse_camera_index(camera_id);
-
-        // Open in any delivered format, then switch to the one closest to the
-        // request among everything the camera offers.
-        let mut camera = NokhwaCamera::new(
-            index,
-            RequestedFormat::with_formats(RequestedFormatType::None, &DELIVERED_FORMATS),
-        )
-        .map_err(|e| CameraError::OpenFailed(e.to_string()))?;
-        let offered = camera
-            .compatible_camera_formats()
-            .map_err(|e| CameraError::OpenFailed(e.to_string()))?;
-        let format = choose_format(&offered, config.resolution, config.frame_rate.max(1))
-            .ok_or_else(|| {
-                CameraError::OpenFailed(format!(
-                    "camera offers none of the formats the desktop backend runs ({DELIVERED_FORMATS:?}): {offered:?}"
-                ))
-            })?;
-        let source_color = source_color(format.format()).ok_or_else(|| {
-            CameraError::OpenFailed(format!(
-                "camera negotiated unsupported frame format {}",
-                format.format()
-            ))
-        })?;
-        camera
-            .set_camera_requset(RequestedFormat::with_formats(
-                RequestedFormatType::Exact(format),
-                &DELIVERED_FORMATS,
-            ))
-            .map_err(|e| CameraError::OpenFailed(e.to_string()))?;
-
-        let resolution = camera.resolution();
-        let res = Resolution {
-            width: resolution.width(),
-            height: resolution.height(),
-        };
-
-        let capabilities = build_desktop_capabilities(res, &config)?;
-
-        // Start streaming immediately (RAII)
-        camera
-            .open_stream()
-            .map_err(|e| CameraError::StartFailed(e.to_string()))?;
+        let analysis_enabled = config.analysis.is_some();
 
         let streaming = Arc::new(AtomicBool::new(true));
-
-        // Wrap camera in SendableCamera for thread safety
-        let camera = Arc::new(Mutex::new(SendableCamera(camera)));
+        let terminal_error = Arc::new(OnceLock::new());
         let (subscriber_tx, subscriber_rx) = async_channel::unbounded();
-        spawn_capture_thread(camera, subscriber_rx, Arc::clone(&streaming));
+        let (init_tx, init_rx) = async_channel::bounded(1);
+
+        let capture_thread = spawn_capture_thread(
+            camera_id.to_string(),
+            config,
+            subscriber_rx,
+            Arc::clone(&terminal_error),
+            Arc::clone(&streaming),
+            init_tx,
+        )?;
+
+        let (opened, stop) = match init_rx.recv().await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => {
+                let _ = capture_thread.join();
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = capture_thread.join();
+                return Err(CameraError::OpenFailed(
+                    "capture thread exited before completing initialization".into(),
+                ));
+            }
+        };
+
+        let capabilities = match build_desktop_capabilities(&opened) {
+            Ok(caps) => caps,
+            Err(error) => {
+                streaming.store(false, Ordering::SeqCst);
+                stop.signal();
+                let _ = capture_thread.join();
+                return Err(error);
+            }
+        };
 
         Ok(Self {
             device,
             queue,
-            resolution: res,
-            source_color,
+            resolution: opened.resolution,
+            source_color: opened.source_color,
             capabilities,
             controls: CameraControls::default(),
             subscriber_tx,
+            terminal_error,
             streaming,
-            frame_rate: config.frame_rate.max(1),
-            analysis_enabled: config.analysis.is_some(),
+            stop,
+            capture_thread: Some(capture_thread),
+            frame_rate: opened.frame_rate.max(1),
+            analysis_enabled,
             recording: None,
             photo_converter,
         })
@@ -506,11 +706,17 @@ impl CameraInner {
         let (sender, receiver) = async_channel::bounded(capacity);
         let dropped = Arc::new(AtomicU64::new(0));
         // Unbounded, so registration never blocks. When the capture thread
-        // has already exited the receiver simply yields no frames.
-        let _ = self.subscriber_tx.try_send(Subscriber {
-            sender,
-            dropped: Arc::clone(&dropped),
-        });
+        // has already exited with an error, deliver that error directly so
+        // late subscribers see why capture ended.
+        if let Err(async_channel::TrySendError::Closed(sub)) =
+            self.subscriber_tx.try_send(Subscriber {
+                sender,
+                dropped: Arc::clone(&dropped),
+            })
+            && let Some(error) = self.terminal_error.get()
+        {
+            let _ = sub.sender.try_send(Err(error.clone()));
+        }
         FrameSubscription { receiver, dropped }
     }
 
@@ -721,8 +927,11 @@ impl CameraInner {
 
 impl Drop for CameraInner {
     fn drop(&mut self) {
-        // Signal the capture thread to stop
         self.streaming.store(false, Ordering::SeqCst);
+        self.stop.signal();
+        if let Some(join) = self.capture_thread.take() {
+            let _ = join.join();
+        }
         if let Some(session) = self.recording.take() {
             let _ = session.stop();
         }
@@ -733,6 +942,7 @@ impl Drop for CameraInner {
 mod tests {
     use super::*;
     use crate::upload::FrameUploader;
+    use std::io::Cursor;
 
     /// A lagging subscriber loses its pending frame to the newest one, and
     /// the loss is counted on the subscription rather than hidden.
@@ -766,8 +976,13 @@ mod tests {
         assert!(subscribers.is_empty());
     }
 
-    fn offered(width: u32, height: u32, format: NokhwaFrameFormat, fps: u32) -> NokhwaCameraFormat {
-        NokhwaCameraFormat::new_from(width, height, format, fps)
+    const fn offered(width: u32, height: u32, format: PixelFormat, frame_rate: u32) -> CameraMode {
+        CameraMode {
+            width,
+            height,
+            format,
+            frame_rate,
+        }
     }
 
     /// The closest resolution wins, then the closest frame rate, and only a
@@ -776,44 +991,113 @@ mod tests {
     fn format_choice_prefers_resolution_then_frame_rate_then_uncompressed() {
         let full_hd = Resolution::FULL_HD;
         let formats = [
-            offered(1920, 1080, NokhwaFrameFormat::YUYV, 5),
-            offered(1920, 1080, NokhwaFrameFormat::MJPEG, 30),
-            offered(1280, 720, NokhwaFrameFormat::NV12, 30),
-            offered(1920, 1080, NokhwaFrameFormat::GRAY, 30),
+            offered(1920, 1080, PixelFormat::Yuyv, 5),
+            offered(1920, 1080, PixelFormat::Mjpeg, 30),
+            offered(1280, 720, PixelFormat::Nv12, 30),
         ];
         assert_eq!(
             choose_format(&formats, full_hd, 30),
-            Some(offered(1920, 1080, NokhwaFrameFormat::MJPEG, 30))
+            Some(offered(1920, 1080, PixelFormat::Mjpeg, 30))
         );
         assert_eq!(
             choose_format(&formats, full_hd, 5),
-            Some(offered(1920, 1080, NokhwaFrameFormat::YUYV, 5))
+            Some(offered(1920, 1080, PixelFormat::Yuyv, 5))
         );
         let tied = [
-            offered(1280, 720, NokhwaFrameFormat::MJPEG, 30),
-            offered(1280, 720, NokhwaFrameFormat::YUYV, 30),
-            offered(1280, 720, NokhwaFrameFormat::NV12, 30),
+            offered(1280, 720, PixelFormat::Mjpeg, 30),
+            offered(1280, 720, PixelFormat::Yuyv, 30),
+            offered(1280, 720, PixelFormat::Nv12, 30),
         ];
         assert_eq!(
             choose_format(&tied, Resolution::HD, 30),
-            Some(offered(1280, 720, NokhwaFrameFormat::NV12, 30))
+            Some(offered(1280, 720, PixelFormat::Nv12, 30))
         );
-        assert_eq!(
-            choose_format(
-                &[offered(640, 480, NokhwaFrameFormat::RAWRGB, 30)],
-                Resolution::HD,
-                30
-            ),
-            None
-        );
+        assert_eq!(choose_format(&[], Resolution::HD, 30), None);
     }
 
     #[test]
-    fn source_color_matches_the_negotiated_desktop_format() {
-        assert_eq!(source_color(NokhwaFrameFormat::NV12), Some(UVC_YCBCR_COLOR));
-        assert_eq!(source_color(NokhwaFrameFormat::YUYV), Some(UVC_YCBCR_COLOR));
-        assert_eq!(source_color(NokhwaFrameFormat::MJPEG), Some(JFIF_RGB_COLOR));
-        assert_eq!(source_color(NokhwaFrameFormat::GRAY), None);
+    fn default_source_color_matches_the_negotiated_desktop_format() {
+        assert_eq!(default_source_color(PixelFormat::Nv12), UVC_YCBCR_COLOR);
+        assert_eq!(default_source_color(PixelFormat::Yuyv), UVC_YCBCR_COLOR);
+        assert_eq!(default_source_color(PixelFormat::Mjpeg), JFIF_RGB_COLOR);
+    }
+
+    #[test]
+    fn repack_nv12_and_yuyv_strip_row_padding() {
+        // 4x2 NV12 with stride 6 (2 bytes padding per row).
+        let mut padded_nv12 = [0u8; 6 * 3];
+        padded_nv12[0..4].copy_from_slice(&[1, 2, 3, 4]);
+        padded_nv12[6..10].copy_from_slice(&[5, 6, 7, 8]);
+        padded_nv12[12..16].copy_from_slice(&[90, 240, 91, 241]);
+        assert_eq!(
+            repack_nv12(&padded_nv12, 4, 2, 6).expect("strided NV12 unpacks"),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 90, 240, 91, 241]
+        );
+        assert!(repack_nv12(&padded_nv12[..10], 4, 2, 6).is_err());
+
+        // 2x2 YUYV with stride 6 (2 bytes padding per row).
+        let mut padded_yuyv = [0u8; 6 * 2];
+        padded_yuyv[0..4].copy_from_slice(&[10, 128, 11, 128]);
+        padded_yuyv[6..10].copy_from_slice(&[20, 128, 21, 128]);
+        assert_eq!(
+            repack_yuyv(&padded_yuyv, 2, 2, 6).expect("strided YUYV unpacks"),
+            vec![10, 128, 11, 128, 20, 128, 21, 128]
+        );
+        assert!(repack_yuyv(&padded_yuyv[..4], 2, 2, 6).is_err());
+    }
+
+    /// Removes DHT (`0xFF 0xC4`) segments from a JFIF byte stream, simulating
+    /// UVC MJPEG frames that rely on standard Annex K Huffman tables.
+    fn strip_jpeg_dht(jpeg: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(jpeg.len());
+        let mut i = 0;
+        while i + 1 < jpeg.len() {
+            if jpeg[i] == 0xFF && jpeg[i + 1] == 0xD8 {
+                out.extend_from_slice(&jpeg[i..i + 2]);
+                i += 2;
+                continue;
+            }
+            if jpeg[i] == 0xFF && jpeg[i + 1] == 0xDA {
+                // Start of Scan: copy the rest verbatim.
+                out.extend_from_slice(&jpeg[i..]);
+                break;
+            }
+            if jpeg[i] == 0xFF && jpeg[i + 1] != 0x00 && jpeg[i + 1] != 0xFF {
+                let marker = jpeg[i + 1];
+                let seg_len = usize::from(u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]));
+                let end = i + 2 + seg_len;
+                if marker != 0xC4 {
+                    out.extend_from_slice(&jpeg[i..end]);
+                }
+                i = end;
+            } else {
+                out.push(jpeg[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decode_mjpeg_decodes_standard_and_dht_omitted_uvc_frames() {
+        let img = image::RgbImage::from_fn(8, 8, |x, y| {
+            #[allow(clippy::cast_possible_truncation)]
+            image::Rgb([(x * 32) as u8, (y * 32) as u8, 128])
+        });
+        let mut jpeg = Vec::new();
+        img.write_to(&mut Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .expect("encode test JPEG");
+
+        let decoded = decode_mjpeg(&jpeg, 8, 8).expect("standard JPEG decodes");
+        assert_eq!(decoded.len(), 8 * 8 * 4);
+
+        let mjpeg_without_dht = strip_jpeg_dht(&jpeg);
+        assert!(mjpeg_without_dht.len() < jpeg.len(), "DHT must be stripped");
+        let decoded_no_dht =
+            decode_mjpeg(&mjpeg_without_dht, 8, 8).expect("UVC MJPEG without DHT decodes");
+        assert_eq!(decoded_no_dht.len(), 8 * 8 * 4);
+
+        assert!(decode_mjpeg(&jpeg, 16, 8).is_err());
     }
 
     #[test]

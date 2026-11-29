@@ -1,26 +1,51 @@
 name: Setup Linux native dependencies
 description: >
-  Installs the native libraries a Linux build of this workspace needs: Wayland
-  and XCB, audio (ALSA, PipeWire), video (VA-API, GBM, EGL, nasm) and libclang
-  for the bindgen-based crates. Every Linux job needs the same list, so it
-  lives here once instead of in seven copies across the workflows — the
-  copies had already drifted apart by one job, the release preflight, which
-  installed nothing and failed building rustdoc because `khronos-egl` could
-  not find `egl.pc`.
+  Provisions the locked Linux native libraries a build of this workspace needs
+  from the repository's root flake.nix (Wayland, XCB, ALSA, PipeWire, VA-API,
+  GBM, EGL, nasm, and libclang) without touching Ubuntu apt archives or setting
+  a global LD_LIBRARY_PATH.
 runs:
   using: composite
   steps:
-    - name: Install Linux dependencies
-      uses: ./.github/actions/apt-install
-      with:
-        packages: >-
-          libwayland-dev
-          libxkbcommon-dev
-          libasound2-dev
-          libva-dev
-          libgbm-dev
-          libegl-dev
-          libpipewire-0.3-dev
-          nasm
-          libclang-dev
-          libxcb1-dev
+    - name: Install Nix
+      if: env.WATERKIT_NIX_INSTALLED != '1'
+      uses: DeterminateSystems/nix-installer-action@v23
+
+    - name: Restore Magic Nix Cache
+      if: env.WATERKIT_NIX_INSTALLED != '1'
+      uses: DeterminateSystems/magic-nix-cache-action@v15
+
+    - name: Mark Nix as installed
+      if: env.WATERKIT_NIX_INSTALLED != '1'
+      shell: bash
+      run: echo "WATERKIT_NIX_INSTALLED=1" >> "$GITHUB_ENV"
+
+    - name: Provision Linux dependencies from flake.nix
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        flake_dir="$(cd "${ACTION_PATH}/../../.." && pwd)"
+        env_json="$(mktemp "${RUNNER_TEMP:-/tmp}/waterkit-nix-linux-deps.XXXXXX.json")"
+        trap 'rm -f "${env_json}"' EXIT
+        nix print-dev-env --json "path:${flake_dir}#linux-deps" > "${env_json}"
+        python3 "${flake_dir}/.github/scripts/export-nix-env.py" cc "${GITHUB_ENV}" "${env_json}"
+
+    - name: Verify provisioned Linux environment
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+          echo "::error::LD_LIBRARY_PATH must not be set globally by setup-linux-deps"
+          exit 1
+        fi
+        command -v cc
+        command -v ld
+        command -v pkg-config
+        command -v nasm
+        pkg-config --exists wayland-client wayland-protocols xkbcommon alsa libva gbm egl vulkan libpipewire-0.3 xcb
+        test -f "${VK_DRIVER_FILES}"
+        test "${VK_ICD_FILENAMES}" = "${VK_DRIVER_FILES}"
+        test -n "${LIBCLANG_PATH:-}"
+        ls "${LIBCLANG_PATH}"/libclang.so* >/dev/null

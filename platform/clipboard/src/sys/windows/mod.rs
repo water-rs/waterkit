@@ -106,7 +106,7 @@ mod imp {
             self.ptr.cast()
         }
 
-        const fn as_mut_ptr(&mut self) -> *mut u8 {
+        const fn as_mut_ptr(&self) -> *mut u8 {
             self.ptr.cast()
         }
     }
@@ -137,7 +137,7 @@ mod imp {
         if !bytes.is_empty() {
             let lock_result = GlobalLockGuard::lock(hglobal);
             match lock_result {
-                Ok(mut guard) => {
+                Ok(guard) => {
                     // SAFETY: `hglobal` was allocated with at least `bytes.len()` bytes
                     // and `guard` holds it locked for the duration of the copy.
                     unsafe {
@@ -174,6 +174,9 @@ mod imp {
     /// Read raw bytes for `format` from the already-open clipboard.
     /// Returns `Ok(None)` when `format` is not currently present.
     fn read_clipboard_bytes(format: u32) -> Result<Option<Vec<u8>>, ClipboardError> {
+        if !is_format_available(format)? {
+            return Ok(None);
+        }
         // SAFETY: clear stale thread error state so an absent format is not
         // misreported as an OS error.
         unsafe { SetLastError(ERROR_SUCCESS) };
@@ -385,8 +388,10 @@ mod imp {
                 return Ok(None);
             };
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
                 .take_while(|&unit| unit != 0)
                 .collect();
             String::from_utf16(&units)

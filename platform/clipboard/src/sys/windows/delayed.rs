@@ -17,7 +17,9 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, SetLastError, WPARAM,
+};
 use windows::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::CF_HDROP;
@@ -78,7 +80,7 @@ pub fn start_delayed_file_promise(
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize, ClipboardError>>(1);
     let handle = thread::Builder::new()
         .name("waterkit-clipboard-delayed".into())
-        .spawn(move || run_delayed_loop(provider, ready_tx))
+        .spawn(move || run_delayed_loop(provider, &ready_tx))
         .map_err(|error| {
             ClipboardError::Platform(format!(
                 "failed to spawn clipboard delayed-render thread: {error}"
@@ -109,7 +111,7 @@ pub fn start_delayed_file_promise(
 )]
 fn run_delayed_loop(
     provider: FileProvider,
-    ready_tx: mpsc::SyncSender<Result<isize, ClipboardError>>,
+    ready_tx: &mpsc::SyncSender<Result<isize, ClipboardError>>,
 ) {
     // SAFETY: `None` requests the handle of the current executable module.
     let hmodule = match unsafe { GetModuleHandleW(None) } {
@@ -182,23 +184,7 @@ fn run_delayed_loop(
         }
     };
 
-    let advertise_result = (|| -> Result<(), ClipboardError> {
-        let _guard = ClipboardGuard::open(Some(hwnd))?;
-        // SAFETY: clipboard is open and owned by `hwnd`.
-        unsafe { EmptyClipboard() }
-            .map_err(|error| ClipboardError::Platform(format!("EmptyClipboard failed: {error}")))?;
-        // SAFETY: passing `None` advertises `CF_HDROP` for delayed rendering;
-        // Windows will send `WM_RENDERFORMAT` to `hwnd` on demand. Note that
-        // `SetClipboardData(..., None)` returns `NULL` with `ERROR_SUCCESS` on
-        // success, which `windows` 0.62 maps to `Err(HRESULT(0))`.
-        match unsafe { SetClipboardData(u32::from(CF_HDROP.0), None) } {
-            Ok(_) => Ok(()),
-            Err(error) if error.code().0 == 0 => Ok(()),
-            Err(error) => Err(ClipboardError::Platform(format!(
-                "SetClipboardData(CF_HDROP, NULL) failed: {error}"
-            ))),
-        }
-    })();
+    let advertise_result = advertise_delayed_hdrop(hwnd);
 
     if let Err(error) = advertise_result {
         // Clear provider before DestroyWindow so `WM_RENDERALLFORMATS` cannot run.
@@ -240,6 +226,28 @@ fn run_delayed_loop(
     drop(unsafe { Box::from_raw(state_ptr) });
 }
 
+fn advertise_delayed_hdrop(hwnd: HWND) -> Result<(), ClipboardError> {
+    let _guard = ClipboardGuard::open(Some(hwnd))?;
+    // SAFETY: clipboard is open and owned by `hwnd`.
+    unsafe { EmptyClipboard() }
+        .map_err(|error| ClipboardError::Platform(format!("EmptyClipboard failed: {error}")))?;
+    // SAFETY: reset stale thread error state before calling `SetClipboardData`;
+    // delayed rendering intentionally returns `NULL` on success, so the wrapper
+    // can only distinguish failure through `GetLastError`.
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    // SAFETY: passing `None` advertises `CF_HDROP` for delayed rendering;
+    // Windows will send `WM_RENDERFORMAT` to `hwnd` on demand. Note that
+    // `SetClipboardData(..., None)` returns `NULL` with `ERROR_SUCCESS` on
+    // success, which `windows` 0.62 maps to `Err(HRESULT(0))`.
+    match unsafe { SetClipboardData(u32::from(CF_HDROP.0), None) } {
+        Ok(_) => Ok(()),
+        Err(error) if error.code().0 == 0 => Ok(()),
+        Err(error) => Err(ClipboardError::Platform(format!(
+            "SetClipboardData(CF_HDROP, NULL) failed: {error}"
+        ))),
+    }
+}
+
 fn render_provider(state: &mut DelayedState, open_clipboard: Option<HWND>) {
     let Some(provider) = state.provider.take() else {
         return;
@@ -277,10 +285,6 @@ fn render_provider(state: &mut DelayedState, open_clipboard: Option<HWND>) {
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "GWLP_USERDATA stores a pointer-sized integer; cast via `as _` matches both 32-bit and 64-bit Windows"
-)]
 unsafe extern "system" fn delayed_wndproc(
     hwnd: HWND,
     msg: u32,

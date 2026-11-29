@@ -81,7 +81,7 @@ pub fn start_watch()
 
     let handle = thread::Builder::new()
         .name("waterkit-clipboard-watch".into())
-        .spawn(move || run_watcher_loop(thread_event_tx, cf_html, cf_png, ready_tx))
+        .spawn(move || run_watcher_loop(thread_event_tx, cf_html, cf_png, &ready_tx))
         .map_err(|error| {
             ClipboardError::Platform(format!("failed to spawn clipboard watcher thread: {error}"))
         })?;
@@ -116,7 +116,7 @@ fn run_watcher_loop(
     sender: async_channel::Sender<ClipboardEvent>,
     cf_html: u32,
     cf_png: u32,
-    ready_tx: mpsc::SyncSender<Result<isize, ClipboardError>>,
+    ready_tx: &mpsc::SyncSender<Result<isize, ClipboardError>>,
 ) {
     // SAFETY: `None` requests the handle of the current executable module.
     let hmodule = match unsafe { GetModuleHandleW(None) } {
@@ -232,10 +232,6 @@ fn run_watcher_loop(
     drop(unsafe { Box::from_raw(state_ptr) });
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "GWLP_USERDATA stores a pointer-sized integer; cast via `as _` matches both 32-bit and 64-bit Windows"
-)]
 unsafe extern "system" fn watcher_wndproc(
     hwnd: HWND,
     msg: u32,

@@ -9,9 +9,13 @@ CLL = "CLL"
 # taking an int and a boolean and returning void. Respelling these breaks
 # every method descriptor they appear in.
 IZ = "IZ"
-# nokhwa spells its format-request setter `set_camera_requset`; calling it
-# needs the upstream spelling.
+# Historical CHANGELOG.md entry referencing nokhwa's `set_camera_requset` spelling.
 requset = "requset"
+# Linux V4L2 UAPI spells stream parameter ioctls and structs `VIDIOC_G_PARM`,
+# `VIDIOC_S_PARM`, and `v4l2_streamparm`.
+PARM = "PARM"
+Parm = "Parm"
+parm = "parm"
 # Mirrors the `seek` API it reports on, rather than the English past tense.
 seeked = "seeked"
 thw = "thw"

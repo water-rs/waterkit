@@ -56,9 +56,10 @@ A `Frame` exposes what it holds rather than a hidden RGBA texture:
 Frame timestamps: `Frame::timestamp()` reads zero on the first frame the
 camera delivered after it opened and measures every later frame on the platform's
 capture clock — the sample buffer's presentation time on Apple, the image's
-sensor timestamp (start of exposure) on Android, and the capture thread's
-receipt time on Windows and Linux. Timestamps are monotonic within one open
-but are not wall-clock time and are not comparable between cameras or
+sensor timestamp (start of exposure) on Android, `v4l2_buffer.timestamp`
+(`CLOCK_MONOTONIC`) on Linux, and `IMFSample::GetSampleTime` (Media Foundation's
+monotonic 100-nanosecond clock) on Windows. Timestamps are monotonic within one
+open but are not wall-clock time and are not comparable between cameras or
 between two opens of the same camera.
 
 What each platform delivers today:
@@ -223,7 +224,8 @@ async fn main() -> Result<(), CameraError> {
 | :--- | :--- |
 | iOS / macOS | AVFoundation + objc2 |
 | Android | Camera2 + MediaRecorder + Kotlin bridge |
-| Windows / Linux | `nokhwa` |
+| Linux | V4L2 (`<linux/videodev2.h>`) |
+| Windows | Media Foundation (`IMFSourceReader`) |
 
 ## Permissions
 

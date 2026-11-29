@@ -44,6 +44,8 @@ runs:
         command -v ld
         command -v pkg-config
         command -v nasm
-        pkg-config --exists wayland-client wayland-protocols xkbcommon alsa libva gbm egl libpipewire-0.3 xcb
+        pkg-config --exists wayland-client wayland-protocols xkbcommon alsa libva gbm egl vulkan libpipewire-0.3 xcb
+        test -f "${VK_DRIVER_FILES}"
+        test "${VK_ICD_FILENAMES}" = "${VK_DRIVER_FILES}"
         test -n "${LIBCLANG_PATH:-}"
         ls "${LIBCLANG_PATH}"/libclang.so* >/dev/null

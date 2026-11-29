@@ -6,6 +6,7 @@ directories ahead of standard system directories (/usr/bin, /bin, ...) while
 preserving ~/.cargo/bin, $RUNNER_TEMP, and toolchain prefixes.
 """
 
+import glob
 import json
 import os
 import shlex
@@ -80,6 +81,7 @@ def main():
     ldflags_tokens = []
     rpath_tokens = []
     extra_exports = {}
+    mesa_lib = None
 
     for path in json_files:
         with open(path, "r", encoding="utf-8") as fh:
@@ -107,9 +109,18 @@ def main():
             if rpaths:
                 rpath_tokens.extend(shlex.split(rpaths))
 
-            libclang_path = exported(variables, "LIBCLANG_PATH")
-            if libclang_path:
-                extra_exports["LIBCLANG_PATH"] = libclang_path
+            for key in (
+                "LIBCLANG_PATH",
+                "WGPU_BACKEND",
+                "GALLIUM_OVERRIDE_CPU_CAPS",
+            ):
+                val = exported(variables, key)
+                if val:
+                    extra_exports[key] = val
+
+            mesa_val = exported(variables, "WATERKIT_NIX_MESA_LIB")
+            if mesa_val:
+                mesa_lib = mesa_val
 
             for key, entry in variables.items():
                 if (
@@ -127,6 +138,22 @@ def main():
 
     nix_path_dirs = dedup(nix_path_dirs)
     pkg_config_dirs = dedup(pkg_config_dirs)
+
+    if uses_cc_wrapper:
+        if not mesa_lib:
+            raise SystemExit("linux-deps did not export WATERKIT_NIX_MESA_LIB")
+        icd_matches = sorted(
+            glob.glob(
+                os.path.join(mesa_lib, "share", "vulkan", "icd.d", "lvp_icd.*.json")
+            )
+        )
+        if len(icd_matches) != 1:
+            raise SystemExit(
+                f"Expected exactly one Lavapipe ICD manifest under {mesa_lib}, found: {icd_matches}"
+            )
+        icd_path = icd_matches[0]
+        extra_exports["VK_DRIVER_FILES"] = icd_path
+        extra_exports["VK_ICD_FILENAMES"] = icd_path
 
     current_path = [p for p in os.environ.get("PATH", "").split(":") if p]
     filtered_current = [p for p in current_path if p not in nix_path_dirs]

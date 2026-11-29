@@ -31,6 +31,8 @@
             pkgs.libgbm
             pkgs.mesa
             pkgs.libglvnd
+            pkgs.vulkan-loader
+            pkgs.vulkan-headers
             pkgs.pipewire
             pkgs.libxcb
           ];
@@ -43,9 +45,13 @@
             pkgs.libgbm
             pkgs.mesa
             pkgs.libglvnd
+            pkgs.vulkan-loader
             pkgs.pipewire
             pkgs.libxcb
           ];
+
+          icdArch = if pkgs.stdenv.hostPlatform.isx86_64 then "x86_64" else "aarch64";
+          lavapipeIcd = "${lib.getLib pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${icdArch}.json";
 
           x11DisplayTools = [
             pkgs.xorg-server
@@ -59,7 +65,7 @@
           ];
 
           waylandDataControlTools = [
-            pkgs.sway
+            pkgs.sway-unwrapped
             pkgs.wl-clipboard
           ];
         in
@@ -71,6 +77,10 @@
             ] ++ x11DisplayTools ++ waylandCompositorTools ++ waylandDataControlTools;
             buildInputs = linuxLibs;
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+            VK_DRIVER_FILES = lavapipeIcd;
+            VK_ICD_FILENAMES = lavapipeIcd;
+            WGPU_BACKEND = "vulkan";
+            GALLIUM_OVERRIDE_CPU_CAPS = "avx";
             NIX_LDFLAGS = rpathFlags linuxRpathLibs;
           };
 
@@ -81,7 +91,10 @@
             ];
             buildInputs = linuxLibs;
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+            WATERKIT_NIX_MESA_LIB = "${lib.getLib pkgs.mesa}";
             WATERKIT_NIX_RPATH_LDFLAGS = rpathFlags linuxRpathLibs;
+            WGPU_BACKEND = "vulkan";
+            GALLIUM_OVERRIDE_CPU_CAPS = "avx";
           };
 
           x11-display = pkgs.mkShellNoCC {

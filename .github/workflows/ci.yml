@@ -4,6 +4,8 @@ permissions:
   contents: read
   checks: write
   id-token: write
+  # dorny/paths-filter lists a pull request's changed files.
+  pull-requests: read
 
 on:
   # Integration branches only: a topic branch that also has a pull request
@@ -34,6 +36,45 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: echo "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME} is not a release bump"
+
+  changes:
+    # Classify whether a change can affect `feature-checks` (`--no-dev-deps`).
+    # Pull requests touching only harnesses, tests, docs, or unrelated
+    # workflows skip the 15-20 minute `cargo hack` sweep; `main` pushes always
+    # run it.
+    name: Changes
+    needs: bump
+    if: needs.bump.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      features: ${{ steps.filter.outputs.features }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          base: ${{ github.ref_name }}
+          filters: |
+            features:
+              - "**/Cargo.toml"
+              - "**/Cargo.lock"
+              - "rust-toolchain*"
+              - ".cargo/**"
+              - "src/**"
+              - "core/**"
+              - "platform/**"
+              - "device/**"
+              - "multimedia/**"
+              - "identity/**"
+              - "sharing/**"
+              - "utils/build/**"
+              - ".github/workflows/ci.yml"
+              - ".github/actions/setup-linux-deps/**"
+              - ".github/actions/apt-install/**"
+              - ".github/apt.conf"
 
   fmt:
     name: Format
@@ -253,7 +294,8 @@ jobs:
 
   feature-checks:
     name: Features
-    needs: bump
+    needs: [bump, changes]
+    if: needs.bump.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.features == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -287,7 +329,7 @@ jobs:
     # job passed or was skipped (release-plz bump pull requests skip all).
     name: CI result
     if: always()
-    needs: [bump, fmt, clippy, cross-clippy, coverage, typos, audit, feature-checks, test]
+    needs: [bump, changes, fmt, clippy, cross-clippy, coverage, typos, audit, feature-checks, test]
     runs-on: ubuntu-latest
     steps:
       - name: Check job results

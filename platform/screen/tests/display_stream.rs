@@ -59,7 +59,7 @@ mod mac {
         CGDirectDisplayID, CGDisplayChangeSummaryFlags, CGDisplayIsBuiltin, CGDisplayIsInMirrorSet,
         CGDisplayModelNumber, CGDisplayRegisterReconfigurationCallback,
         CGDisplayRemoveReconfigurationCallback, CGDisplayVendorNumber, CGError,
-        CGGetActiveDisplayList, CGGetOnlineDisplayList,
+        CGGetActiveDisplayList, CGGetOnlineDisplayList, CGPreflightScreenCaptureAccess,
     };
     use objc2_foundation::{NSArray, NSNumber, NSString};
     use waterkit_screen::{
@@ -343,6 +343,116 @@ mod mac {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
+    /// Walks up the process tree so TCC attribution (the responsible process)
+    /// is visible in a failure report.
+    fn process_ancestry() -> String {
+        let mut lines = Vec::new();
+        let mut pid = std::process::id();
+        for _ in 0..32 {
+            let pid_arg = pid.to_string();
+            let Ok(output) = command_line("ps", &["-o", "ppid=,comm=", "-p", &pid_arg]).output()
+            else {
+                break;
+            };
+            let line = String::from_utf8_lossy(&output.stdout);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let parent_str = parts.next().unwrap_or("");
+            let comm = parts.next().map_or("", str::trim);
+            lines.push(format!("  pid={pid} ppid={parent_str} comm={comm}"));
+            let Ok(parent_id) = parent_str.parse::<u32>() else {
+                break;
+            };
+            if parent_id == 0 || parent_id == pid {
+                break;
+            }
+            pid = parent_id;
+        }
+        if lines.is_empty() {
+            "  (unavailable)".to_owned()
+        } else {
+            lines.join("\n")
+        }
+    }
+
+    /// Reads `replayd`'s direct-capture approval plist when present.
+    fn replayd_approvals() -> String {
+        let Some(home) = std::env::home_dir() else {
+            return "(home directory unknown)".to_owned();
+        };
+        let path = home
+            .join("Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist");
+        if !path.exists() {
+            return format!("(absent: {})", path.display());
+        }
+        match Command::new("plutil").arg("-p").arg(&path).output() {
+            Ok(output) if output.status.success() => {
+                String::from_utf8_lossy(&output.stdout).trim().to_owned()
+            }
+            Ok(output) => format!(
+                "(plutil exited {}: {})",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(error) => format!("(could not run plutil: {error})"),
+        }
+    }
+
+    /// Reports macOS Screen Recording TCC (`kTCCServiceScreenCapture`) and
+    /// `replayd` direct-capture consent state so a `ScreenCaptureKit` failure
+    /// names the missing grant or consent.
+    fn screen_capture_permission_report() -> String {
+        let preflight = CGPreflightScreenCaptureAccess();
+        let cause = if preflight {
+            "CGPreflightScreenCaptureAccess() == true (kTCCServiceScreenCapture is granted); \
+             ScreenCaptureKit refused direct-capture consent (ScreenCaptureApprovals.plist) \
+             or replayd rejected capture"
+        } else {
+            "missing macOS Screen Recording TCC grant (kTCCServiceScreenCapture): \
+             CGPreflightScreenCaptureAccess() == false"
+        };
+        let exe = std::env::current_exe().map_or_else(
+            |error| format!("(unknown: {error})"),
+            |path| path.display().to_string(),
+        );
+        let ancestry = process_ancestry();
+        let approvals = replayd_approvals();
+        let tcc_log = filtered_output(
+            &mut command_line(
+                "log",
+                &[
+                    "show",
+                    "--last",
+                    "2m",
+                    "--style",
+                    "compact",
+                    "--predicate",
+                    "process == \"tccd\" OR process == \"replayd\" OR subsystem == \"com.apple.TCC\"",
+                ],
+            ),
+            &[
+                "ScreenCapture",
+                "kTCCServiceScreenCapture",
+                "display_stream",
+                "declined",
+                "deny",
+                "approval",
+                "3801",
+            ],
+        );
+        format!(
+            "--- ScreenCaptureKit permission diagnostics\n\
+             cause: {cause}\n\
+             executable: {exe}\n\
+             process ancestry:\n{ancestry}\n\
+             --- replayd ScreenCaptureApprovals.plist\n{approvals}\n\
+             --- log show tccd/replayd (filtered)\n{tcc_log}"
+        )
+    }
+
     impl Drop for DisplayAdditions {
         fn drop(&mut self) {
             let info = (&raw const *self.added).cast_mut().cast::<c_void>();
@@ -515,10 +625,20 @@ mod mac {
             .pixel_format(PixelFormat::Bgra8);
         let mut stream = assert_send(DisplayStream::new(display_id, config))
             .await
-            .expect("a display stream opens on the virtual display");
+            .unwrap_or_else(|error| {
+                panic!(
+                    "a display stream opens on the virtual display: {error:?}\n{}",
+                    screen_capture_permission_report()
+                )
+            });
         let mut frames = Box::pin(stream.frames());
 
-        assert_send(stream.resume()).await.expect("capture starts");
+        assert_send(stream.resume()).await.unwrap_or_else(|error| {
+            panic!(
+                "capture starts: {error:?}\n{}",
+                screen_capture_permission_report()
+            )
+        });
         assert_frame(
             &next_frame(&mut frames).await,
             1280,
@@ -583,7 +703,12 @@ mod mac {
             &StreamConfig::default(),
         )
         .await
-        .expect("the wgpu stream starts on the virtual display");
+        .unwrap_or_else(|error| {
+            panic!(
+                "the wgpu stream starts on the virtual display: {error:?}\n{}",
+                screen_capture_permission_report()
+            )
+        });
         let deadline = std::time::Instant::now() + FRAME_DEADLINE;
         let frame = loop {
             if let Some(frame) = stream.try_next_frame() {
@@ -624,7 +749,8 @@ mod mac {
         ));
         assert!(
             matches!(result, Err(Error::MonitorNotFound)),
-            "got {result:?}"
+            "got {result:?}\n{}",
+            screen_capture_permission_report()
         );
     }
 }

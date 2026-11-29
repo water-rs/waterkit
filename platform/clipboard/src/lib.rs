@@ -486,8 +486,11 @@ impl Clipboard {
     ///
     /// # Platform Notes
     ///
-    /// - **macOS/iOS**: Uses `NSFilePromiseProvider`
-    /// - **Other platforms**: Falls back to immediate file copy
+    /// - **Windows**: Uses Win32 delayed rendering (`WM_RENDERFORMAT` /
+    ///   `WM_RENDERALLFORMATS`) so the provider runs only when a reader
+    ///   requests the files.
+    /// - **Other platforms**: Runs the provider immediately and writes the
+    ///   resulting file path.
     ///
     /// # Errors
     ///
@@ -517,7 +520,10 @@ impl Clipboard {
     ///
     /// # Platform Notes
     ///
-    /// - **Windows/macOS**: Uses native clipboard change notifications.
+    /// - **Windows**: Uses a hidden message-only window registered with
+    ///   `AddClipboardFormatListener` (`WM_CLIPBOARDUPDATE`).
+    /// - **macOS**: Polls `NSPasteboard.changeCount` on a background thread
+    ///   (macOS provides no pasteboard change notification).
     /// - **Linux**: Watches the display server this handle chose: the
     ///   compositor's data-control selection events on Wayland, `XFixes`
     ///   selection notifications on X11. The selection held when the watch

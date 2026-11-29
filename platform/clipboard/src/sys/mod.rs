@@ -6,18 +6,19 @@ use std::sync::{Arc, Mutex};
 
 // The paths a file write accepts, for every backend that builds file URLs
 #[cfg(any(
-    target_os = "ios",
+    target_vendor = "apple",
     target_os = "android",
     target_os = "linux",
     all(test, unix)
 ))]
 mod file_path;
 
-// Windows and macOS use clipboard-rs
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-mod desktop;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-pub use desktop::ClipboardInner;
+// Windows uses the Win32 clipboard API directly; its pure-Rust CF_HTML and DIB
+// codecs also compile under `#[cfg(test)]` on every host.
+#[cfg(any(target_os = "windows", test))]
+mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::ClipboardInner;
 
 // Linux chooses Wayland (data-control) or X11 per session, for CLIPBOARD and
 // for the PRIMARY selection only Linux has
@@ -26,10 +27,10 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{ClipboardInner, PrimaryInner};
 
-// iOS uses UIPasteboard through objc2
-#[cfg(target_os = "ios")]
+// Apple platforms use UIPasteboard (iOS) and NSPasteboard (macOS) through objc2
+#[cfg(target_vendor = "apple")]
 mod apple;
-#[cfg(target_os = "ios")]
+#[cfg(target_vendor = "apple")]
 pub use apple::ClipboardInner;
 
 // Android uses JNI
@@ -59,17 +60,14 @@ impl WatcherShutdown {
     )]
     pub fn stop(&self) {
         match &self.inner {
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
-            ShutdownInner::Desktop(shutdown) => {
-                if let Some(shutdown) = take(shutdown) {
-                    shutdown.stop();
-                }
-            }
+            // Dropping the guard closes the watcher window and stops the thread.
+            #[cfg(target_os = "windows")]
+            ShutdownInner::Windows(guard) => drop(take(guard)),
             // Dropping the guard stops the watch.
             #[cfg(target_os = "linux")]
             ShutdownInner::Linux(guard) => drop(take(guard)),
-            // Dropping the guard removes the watch's observers.
-            #[cfg(target_os = "ios")]
+            // Dropping the guard removes the observers (iOS) or stops the poll thread (macOS).
+            #[cfg(target_vendor = "apple")]
             ShutdownInner::Apple(guard) => drop(take(guard)),
             #[cfg(target_os = "android")]
             ShutdownInner::Android(session) => {
@@ -97,11 +95,11 @@ fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
 
 /// Platform-specific shutdown mechanism.
 enum ShutdownInner {
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    Desktop(Mutex<Option<clipboard_rs::WatcherShutdown>>),
+    #[cfg(target_os = "windows")]
+    Windows(Mutex<Option<windows::WindowsWatchGuard>>),
     #[cfg(target_os = "linux")]
     Linux(Mutex<Option<linux::WatchGuard>>),
-    #[cfg(target_os = "ios")]
+    #[cfg(target_vendor = "apple")]
     Apple(Mutex<Option<apple::AppleWatchGuard>>),
     #[cfg(target_os = "android")]
     Android(Mutex<Option<android::WatchSession>>),
@@ -119,20 +117,18 @@ type Watch = (
     Arc<WatcherShutdown>,
 );
 
-/// Start watching for clipboard changes.
-///
-/// Returns a receiver that yields `ClipboardEvent`s and a shutdown handle.
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+/// Start watching for clipboard changes on Windows.
+#[cfg(target_os = "windows")]
 #[expect(
     clippy::unused_async,
     reason = "the facade calls every platform's backend through the same async signature; this backend registers its watcher synchronously"
 )]
 pub async fn start_watch(_clipboard: &ClipboardInner) -> Result<Watch, ClipboardError> {
-    let (receiver, shutdown) = desktop::start_watch()?;
+    let (receiver, guard) = windows::start_watch()?;
     Ok((
         receiver,
         Arc::new(WatcherShutdown {
-            inner: ShutdownInner::Desktop(Mutex::new(Some(shutdown))),
+            inner: ShutdownInner::Windows(Mutex::new(Some(guard))),
         }),
     ))
 }
@@ -164,8 +160,8 @@ pub async fn start_watch(_clipboard: &ClipboardInner) -> Result<Watch, Clipboard
     Err(ClipboardError::UnsupportedType("watch".into()))
 }
 
-/// Start watching for clipboard changes.
-#[cfg(target_os = "ios")]
+/// Start watching for clipboard changes on Apple platforms.
+#[cfg(target_vendor = "apple")]
 pub async fn start_watch(_clipboard: &ClipboardInner) -> Result<Watch, ClipboardError> {
     let (receiver, guard) = apple::start_watch().await?;
     Ok((

@@ -26,10 +26,10 @@ waterkit = { version = "0.1", features = ["clipboard"] }
 
 | Platform | Backend |
 | :--- | :--- |
-| **macOS** | `clipboard-rs` (`NSPasteboard`) |
+| **macOS** | `NSPasteboard` (objc2) |
 | **iOS** | `UIPasteboard` (objc2) |
 | **Android** | `ClipboardManager` (Kotlin/JNI) |
-| **Windows** | `clipboard-rs` (Win32) |
+| **Windows** | Win32 clipboard API (`windows`) |
 | **Linux** | `wl-clipboard-rs` (Wayland data-control) in a Wayland session, `x11rb` (X11) otherwise, for CLIPBOARD and PRIMARY alike |
 
 ## Usage

@@ -25,7 +25,9 @@ use objc2_screen_capture_kit::{
     SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
 };
 
-use super::macos::{capture_error, display_filter, find_display};
+use super::macos::{
+    capture_error, display_filter, dropped_completion, find_display, require_screen_capture_access,
+};
 use crate::Error;
 use crate::display_stream::{DisplayStreamConfig, PixelBuffer, PixelFormat};
 
@@ -317,12 +319,9 @@ struct Replied<T> {
 
 impl<T> Replied<T> {
     async fn wait(self) -> Result<T, Error> {
-        self.receiver.await.map_err(|_| {
-            Error::Platform(format!(
-                "{} dropped its completion before replying",
-                self.context
-            ))
-        })?
+        self.receiver
+            .await
+            .map_err(|_| dropped_completion(self.context))?
     }
 }
 
@@ -348,6 +347,7 @@ pub struct DisplayStreamInner {
 
 impl DisplayStreamInner {
     pub async fn new(display_id: u32, config: DisplayStreamConfig) -> Result<Self, Error> {
+        require_screen_capture_access()?;
         let (sender, frames) = async_channel::bounded(FRAME_BACKLOG);
         let opened = {
             let (reply, opened) = reply::<Capture>("SCShareableContent");

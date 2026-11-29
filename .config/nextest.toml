@@ -1,10 +1,11 @@
-# The automation tests share the system's display arrangement and its
+# The automation and display-stream tests share the system's display
+# arrangement (both create virtual displays), ScreenCaptureKit access, and
 # frontmost application: a display one test brings online can move another
-# test's display and the window it is about to press, and some tests change
-# or assert the frontmost application. They run one at a time.
+# test's display and the window it is about to press, and parallel display
+# reconfigurations contend on WindowServer. They run one at a time.
 [test-groups]
 automation-display = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary_id(waterkit-automation::automation)'
+filter = 'binary_id(waterkit-automation::automation) | binary_id(waterkit-screen::display_stream)'
 test-group = 'automation-display'

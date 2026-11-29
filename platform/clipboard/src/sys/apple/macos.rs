@@ -13,7 +13,7 @@ use std::time::Duration;
 use image::{DynamicImage, ImageFormat};
 use objc2::AllocAnyThread as _;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
     NSImage, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeHTML,
     NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
@@ -29,6 +29,37 @@ use objc2_uniform_type_identifiers::{UTType, UTTypeImage};
 /// guidance is to poll `changeCount`. 100 ms balances low wake-up cost
 /// against responsive clipboard observation.
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Run `f` inside an autorelease pool with exclusive access to the process-wide
+/// `NSPasteboard.generalPasteboard` singleton.
+///
+/// `NSPasteboard`'s internal item and type caches are not thread-safe: calling
+/// `availableTypeFromArray:`, `writeObjects:`, or `changeCount` concurrently
+/// from multiple threads (for example, parallel watchers and readers/writers)
+/// mutates internal `NSMutableArray`s without synchronization, causing
+/// Objective-C exceptions or use-after-free crashes. Synchronizing on the
+/// singleton object itself through `objc_sync_enter`/`objc_sync_exit`
+/// serializes every handle in the process without Rust global state.
+fn with_pasteboard<R>(f: impl FnOnce(&NSPasteboard) -> R) -> R {
+    struct SyncGuard(*mut AnyObject);
+
+    impl Drop for SyncGuard {
+        fn drop(&mut self) {
+            // SAFETY: pairs 1:1 with `objc_sync_enter` on the still-retained
+            // `NSPasteboard` singleton.
+            unsafe { objc2::ffi::objc_sync_exit(self.0) };
+        }
+    }
+
+    autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        let raw = (&raw const *pb).cast_mut().cast::<AnyObject>();
+        // SAFETY: `pb` stays retained until after `_guard` drops.
+        unsafe { objc2::ffi::objc_sync_enter(raw) };
+        let _guard = SyncGuard(raw);
+        f(&pb)
+    })
+}
 
 /// macOS clipboard handle.
 #[derive(Debug)]
@@ -57,9 +88,7 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard query is fallible and instance-based"
     )]
     pub fn has_text(&self) -> Result<bool, ClipboardError> {
-        Ok(autoreleasepool(|_| {
-            has_text_on(&NSPasteboard::generalPasteboard())
-        }))
+        Ok(with_pasteboard(has_text_on))
     }
 
     /// Check if HTML is available.
@@ -69,9 +98,7 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard query is fallible and instance-based"
     )]
     pub fn has_html(&self) -> Result<bool, ClipboardError> {
-        Ok(autoreleasepool(|_| {
-            has_html_on(&NSPasteboard::generalPasteboard())
-        }))
+        Ok(with_pasteboard(has_html_on))
     }
 
     /// Check if files are available.
@@ -81,9 +108,7 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard query is fallible and instance-based"
     )]
     pub fn has_files(&self) -> Result<bool, ClipboardError> {
-        Ok(autoreleasepool(|_| {
-            has_files_on(&NSPasteboard::generalPasteboard())
-        }))
+        Ok(with_pasteboard(has_files_on))
     }
 
     /// Check if image is available.
@@ -93,9 +118,7 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard query is fallible and instance-based"
     )]
     pub fn has_image(&self) -> Result<bool, ClipboardError> {
-        Ok(autoreleasepool(|_| {
-            has_image_on(&NSPasteboard::generalPasteboard())
-        }))
+        Ok(with_pasteboard(has_image_on))
     }
 
     // ========== Read (sync, called from blocking::unblock) ==========
@@ -107,8 +130,7 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard backend API is fallible and instance-based"
     )]
     pub fn get_text(&self) -> Result<Option<String>, ClipboardError> {
-        Ok(autoreleasepool(|_| {
-            let pb = NSPasteboard::generalPasteboard();
+        Ok(with_pasteboard(|pb| {
             // SAFETY: `NSPasteboardTypeString` is an immutable framework-exported static.
             pb.stringForType(unsafe { NSPasteboardTypeString })
                 .map(|text| text.to_string())
@@ -121,8 +143,7 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard backend API is instance-based"
     )]
     pub fn get_html(&self) -> Result<Option<String>, ClipboardError> {
-        autoreleasepool(|_| {
-            let pb = NSPasteboard::generalPasteboard();
+        with_pasteboard(|pb| {
             // SAFETY: `NSPasteboardTypeHTML` is an immutable framework-exported static.
             let html_type = unsafe { NSPasteboardTypeHTML };
             if let Some(html) = pb.stringForType(html_type) {
@@ -148,8 +169,7 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard backend API is fallible and instance-based"
     )]
     pub fn get_files(&self) -> Result<Vec<PathBuf>, ClipboardError> {
-        Ok(autoreleasepool(|_| {
-            let pb = NSPasteboard::generalPasteboard();
+        Ok(with_pasteboard(|pb| {
             let Some(items) = pb.pasteboardItems() else {
                 return Vec::new();
             };
@@ -188,25 +208,19 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard backend API is instance-based"
     )]
     pub fn get_image(&self) -> Result<Option<Image>, ClipboardError> {
-        autoreleasepool(|_| {
-            let pb = NSPasteboard::generalPasteboard();
+        enum RawPasteboardImage {
+            Png(Vec<u8>),
+            Tiff(Vec<u8>),
+            Decoded(Image),
+            None,
+        }
+
+        let raw = with_pasteboard(|pb| -> Result<RawPasteboardImage, ClipboardError> {
             // Prefer PNG directly so straight-alpha pixels round-trip without
             // premultiplication loss through CoreGraphics.
             // SAFETY: `NSPasteboardTypePNG` is an immutable framework-exported static.
             if let Some(data) = pb.dataForType(unsafe { NSPasteboardTypePNG }) {
-                let bytes = data.to_vec();
-                let decoded = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
-                    .map_err(|error| {
-                        ClipboardError::InvalidImage(format!(
-                            "failed to decode PNG from pasteboard: {error}"
-                        ))
-                    })?;
-                let rgba = decoded.to_rgba8();
-                return Ok(Some(Image::new(
-                    rgba.width(),
-                    rgba.height(),
-                    rgba.into_raw(),
-                )));
+                return Ok(RawPasteboardImage::Png(data.to_vec()));
             }
 
             // Try TIFF via `image` for lossless straight-alpha decoding when
@@ -214,7 +228,35 @@ impl ClipboardInner {
             // variants or other image UTTypes (HEIC, JPEG, etc.).
             // SAFETY: `NSPasteboardTypeTIFF` is an immutable framework-exported static.
             if let Some(data) = pb.dataForType(unsafe { NSPasteboardTypeTIFF }) {
-                let bytes = data.to_vec();
+                return Ok(RawPasteboardImage::Tiff(data.to_vec()));
+            }
+
+            if !has_image_on(pb) {
+                return Ok(RawPasteboardImage::None);
+            }
+
+            decode_ns_image(pb)
+                .map(|opt| opt.map_or(RawPasteboardImage::None, RawPasteboardImage::Decoded))
+        })?;
+
+        match raw {
+            RawPasteboardImage::None => Ok(None),
+            RawPasteboardImage::Decoded(image) => Ok(Some(image)),
+            RawPasteboardImage::Png(bytes) => {
+                let decoded = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
+                    .map_err(|error| {
+                        ClipboardError::InvalidImage(format!(
+                            "failed to decode PNG from pasteboard: {error}"
+                        ))
+                    })?;
+                let rgba = decoded.to_rgba8();
+                Ok(Some(Image::new(
+                    rgba.width(),
+                    rgba.height(),
+                    rgba.into_raw(),
+                )))
+            }
+            RawPasteboardImage::Tiff(bytes) => {
                 if let Ok(decoded) = image::load_from_memory_with_format(&bytes, ImageFormat::Tiff)
                 {
                     let rgba = decoded.to_rgba8();
@@ -224,27 +266,9 @@ impl ClipboardInner {
                         rgba.into_raw(),
                     )));
                 }
+                with_pasteboard(decode_ns_image)
             }
-
-            if !has_image_on(&pb) {
-                return Ok(None);
-            }
-
-            let Some(ns_image) = NSImage::initWithPasteboard(NSImage::alloc(), &pb) else {
-                return Ok(None);
-            };
-            // SAFETY: null `proposed_dest_rect` asks AppKit for the image's
-            // native pixel representation with no reference context or hints.
-            let Some(cg_image) = (unsafe {
-                ns_image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None)
-            }) else {
-                return Err(ClipboardError::InvalidImage(
-                    "the pasteboard image has no bitmap (CGImage) representation".into(),
-                ));
-            };
-
-            decode_cg_image(&cg_image).map(Some)
-        })
+        }
     }
 
     /// Get binary data by MIME type (or UTI).
@@ -253,11 +277,9 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard backend API is instance-based"
     )]
     pub fn get_binary(&self, mime: &str) -> Result<Option<Vec<u8>>, ClipboardError> {
-        autoreleasepool(|_| {
+        with_pasteboard(|pb| {
             let pb_type = pasteboard_type_for_mime(mime)?;
-            Ok(NSPasteboard::generalPasteboard()
-                .dataForType(&pb_type)
-                .map(|data| data.to_vec()))
+            Ok(pb.dataForType(&pb_type).map(|data| data.to_vec()))
         })
     }
 
@@ -269,7 +291,7 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard backend API is instance-based"
     )]
     pub fn set_text(&self, text: &str) -> Result<(), ClipboardError> {
-        autoreleasepool(|_| {
+        with_pasteboard(|pb| {
             let item = NSPasteboardItem::new();
             // SAFETY: `NSPasteboardTypeString` is an immutable framework-exported static.
             if !item.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
@@ -278,7 +300,7 @@ impl ClipboardInner {
                     "failed to set text on pasteboard item".into(),
                 ));
             }
-            write_items(&NSPasteboard::generalPasteboard(), &[item])
+            write_items(pb, &[item])
         })
     }
 
@@ -291,7 +313,7 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard backend API is instance-based"
     )]
     pub fn set_html(&self, html: &str, alt_text: Option<&str>) -> Result<(), ClipboardError> {
-        autoreleasepool(|_| {
+        with_pasteboard(|pb| {
             let item = NSPasteboardItem::new();
             // SAFETY: `NSPasteboardTypeHTML` is an immutable framework-exported static.
             if !item.setString_forType(&NSString::from_str(html), unsafe { NSPasteboardTypeHTML }) {
@@ -309,7 +331,7 @@ impl ClipboardInner {
                     ));
                 }
             }
-            write_items(&NSPasteboard::generalPasteboard(), &[item])
+            write_items(pb, &[item])
         })
     }
 
@@ -319,8 +341,7 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard backend API is instance-based"
     )]
     pub fn set_files(&self, files: &[PathBuf]) -> Result<(), ClipboardError> {
-        autoreleasepool(|_| {
-            let pb = NSPasteboard::generalPasteboard();
+        with_pasteboard(|pb| {
             if files.is_empty() {
                 pb.clearContents();
                 return Ok(());
@@ -344,7 +365,7 @@ impl ClipboardInner {
                 }
                 items.push(item);
             }
-            write_items(&pb, &items)
+            write_items(pb, &items)
         })
     }
 
@@ -362,7 +383,7 @@ impl ClipboardInner {
             .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
             .map_err(|error| ClipboardError::Encode(format!("failed to encode PNG: {error}")))?;
 
-        autoreleasepool(|_| {
+        with_pasteboard(|pb| {
             let item = NSPasteboardItem::new();
             // SAFETY: `NSPasteboardTypePNG` is an immutable framework-exported static.
             if !item.setData_forType(&NSData::with_bytes(&png), unsafe { NSPasteboardTypePNG }) {
@@ -370,7 +391,7 @@ impl ClipboardInner {
                     "failed to set PNG data on pasteboard item".into(),
                 ));
             }
-            write_items(&NSPasteboard::generalPasteboard(), &[item])
+            write_items(pb, &[item])
         })
     }
 
@@ -380,7 +401,7 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard backend API is instance-based"
     )]
     pub fn set_binary(&self, data: &[u8], mime: &str) -> Result<(), ClipboardError> {
-        autoreleasepool(|_| {
+        with_pasteboard(|pb| {
             let pb_type = pasteboard_type_for_mime(mime)?;
             let item = NSPasteboardItem::new();
             if !item.setData_forType(&NSData::with_bytes(data), &pb_type) {
@@ -388,7 +409,7 @@ impl ClipboardInner {
                     "failed to set binary data for type {mime}"
                 )));
             }
-            write_items(&NSPasteboard::generalPasteboard(), &[item])
+            write_items(pb, &[item])
         })
     }
 
@@ -411,11 +432,28 @@ impl ClipboardInner {
         reason = "the cross-platform clipboard backend API is fallible and instance-based"
     )]
     pub fn clear(&self) -> Result<(), ClipboardError> {
-        autoreleasepool(|_| {
-            NSPasteboard::generalPasteboard().clearContents();
+        with_pasteboard(|pb| {
+            pb.clearContents();
         });
         Ok(())
     }
+}
+
+fn decode_ns_image(pb: &NSPasteboard) -> Result<Option<Image>, ClipboardError> {
+    let Some(ns_image) = NSImage::initWithPasteboard(NSImage::alloc(), pb) else {
+        return Ok(None);
+    };
+    // SAFETY: null `proposed_dest_rect` asks AppKit for the image's
+    // native pixel representation with no reference context or hints.
+    let Some(cg_image) = (unsafe {
+        ns_image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None)
+    }) else {
+        return Err(ClipboardError::InvalidImage(
+            "the pasteboard image has no bitmap (CGImage) representation".into(),
+        ));
+    };
+
+    decode_cg_image(&cg_image).map(Some)
 }
 
 /// Map a MIME type (e.g. `application/x-waterkit-test`) to its canonical
@@ -598,7 +636,7 @@ impl Drop for AppleWatchGuard {
 /// spawned.
 pub async fn start_watch()
 -> Result<(async_channel::Receiver<ClipboardEvent>, AppleWatchGuard), ClipboardError> {
-    let mut last_count = autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount());
+    let mut last_count = with_pasteboard(NSPasteboard::changeCount);
     let (event_tx, event_rx) = async_channel::unbounded();
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
 
@@ -611,18 +649,17 @@ pub async fn start_watch()
                     Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {}
                 }
-                let event = autoreleasepool(|_| {
-                    let pb = NSPasteboard::generalPasteboard();
+                let event = with_pasteboard(|pb| {
                     let current = pb.changeCount();
                     if current == last_count {
                         return None;
                     }
                     last_count = current;
                     Some(ClipboardEvent::new(
-                        has_text_on(&pb),
-                        has_html_on(&pb),
-                        has_files_on(&pb),
-                        has_image_on(&pb),
+                        has_text_on(pb),
+                        has_html_on(pb),
+                        has_files_on(pb),
+                        has_image_on(pb),
                     ))
                 });
                 if let Some(event) = event

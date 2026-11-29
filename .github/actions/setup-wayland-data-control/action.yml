@@ -1,12 +1,12 @@
 name: Start a Wayland compositor with data-control
 description: >
-  Installs sway and wl-clipboard and starts sway with the headless backend.
-  Sway offers the wlr data-control protocol with a primary selection, which
-  `waterkit-clipboard`'s Wayland round trips need for CLIPBOARD and PRIMARY;
-  `wl-clipboard` cross-checks them from outside the crate. The socket is
-  returned as the `wayland-display` output and deliberately not exported to
-  the job's environment, because the other tests pick their display server
-  from WAYLAND_DISPLAY and must keep running against X11.
+  Provisions sway and wl-clipboard from flake.nix and starts sway with the
+  headless backend. Sway offers the wlr data-control protocol with a primary
+  selection, which `waterkit-clipboard`'s Wayland round trips need for CLIPBOARD
+  and PRIMARY; `wl-clipboard` cross-checks them from outside the crate. The
+  socket is returned as the `wayland-display` output and deliberately not
+  exported to the job's environment, because the other tests pick their display
+  server from WAYLAND_DISPLAY and must keep running against X11.
 outputs:
   wayland-display:
     description: Absolute path of the compositor's socket, a value for WAYLAND_DISPLAY.
@@ -14,11 +14,31 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Install sway and wl-clipboard
-      uses: ./.github/actions/apt-install
-      with:
-        packages: sway wl-clipboard
-        options: --no-install-recommends
+    - name: Install Nix
+      if: env.WATERKIT_NIX_INSTALLED != '1'
+      uses: DeterminateSystems/nix-installer-action@v23
+
+    - name: Restore Magic Nix Cache
+      if: env.WATERKIT_NIX_INSTALLED != '1'
+      uses: DeterminateSystems/magic-nix-cache-action@v15
+
+    - name: Mark Nix as installed
+      if: env.WATERKIT_NIX_INSTALLED != '1'
+      shell: bash
+      run: echo "WATERKIT_NIX_INSTALLED=1" >> "$GITHUB_ENV"
+
+    - name: Provision sway and wl-clipboard from flake.nix
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        flake_dir="$(cd "${ACTION_PATH}/../../.." && pwd)"
+        env_json="$(mktemp "${RUNNER_TEMP:-/tmp}/waterkit-nix-sway.XXXXXX.json")"
+        trap 'rm -f "${env_json}"' EXIT
+        nix print-dev-env --json "path:${flake_dir}#wayland-data-control" > "${env_json}"
+        python3 "${flake_dir}/.github/scripts/export-nix-env.py" tools "${GITHUB_ENV}" "${env_json}"
+
     # Sway runs the config's `exec` commands once it listens on its socket,
     # with WAYLAND_DISPLAY set to the socket's name. The script writes that
     # name into a FIFO, which is the readiness handshake, like Xvfb's
@@ -27,6 +47,10 @@ runs:
       id: sway
       shell: bash
       run: |
+        set -euo pipefail
+        command -v sway
+        command -v wl-copy
+        command -v wl-paste
         runtime_dir="$RUNNER_TEMP/sway-runtime"
         mkdir -m 0700 "$runtime_dir"
         ready="$RUNNER_TEMP/sway-ready"

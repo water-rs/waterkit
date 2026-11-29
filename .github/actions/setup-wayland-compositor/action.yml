@@ -1,12 +1,12 @@
 name: Start a Wayland compositor without data-control
 description: >
-  Installs weston and starts it with the headless backend. Weston offers no
-  data-control protocol, which is what `waterkit-clipboard`'s Wayland
-  error-path tests need: in that session CLIPBOARD and PRIMARY must fail with
-  the documented error even though the job's X server is reachable. The socket is returned as the
-  `wayland-display` output and deliberately not exported to the job's
-  environment, because the other tests pick their display server from
-  WAYLAND_DISPLAY and must keep running against X11.
+  Provisions weston from flake.nix and starts it with the headless backend.
+  Weston offers no data-control protocol, which is what `waterkit-clipboard`'s
+  Wayland error-path tests need: in that session CLIPBOARD and PRIMARY must fail
+  with the documented error even though the job's X server is reachable. The
+  socket is returned as the `wayland-display` output and deliberately not
+  exported to the job's environment, because the other tests pick their display
+  server from WAYLAND_DISPLAY and must keep running against X11.
 outputs:
   wayland-display:
     description: Absolute path of the compositor's socket, a value for WAYLAND_DISPLAY.
@@ -14,11 +14,31 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Install weston
-      uses: ./.github/actions/apt-install
-      with:
-        packages: weston
-        options: --no-install-recommends
+    - name: Install Nix
+      if: env.WATERKIT_NIX_INSTALLED != '1'
+      uses: DeterminateSystems/nix-installer-action@v23
+
+    - name: Restore Magic Nix Cache
+      if: env.WATERKIT_NIX_INSTALLED != '1'
+      uses: DeterminateSystems/magic-nix-cache-action@v15
+
+    - name: Mark Nix as installed
+      if: env.WATERKIT_NIX_INSTALLED != '1'
+      shell: bash
+      run: echo "WATERKIT_NIX_INSTALLED=1" >> "$GITHUB_ENV"
+
+    - name: Provision weston from flake.nix
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        flake_dir="$(cd "${ACTION_PATH}/../../.." && pwd)"
+        env_json="$(mktemp "${RUNNER_TEMP:-/tmp}/waterkit-nix-weston.XXXXXX.json")"
+        trap 'rm -f "${env_json}"' EXIT
+        nix print-dev-env --json "path:${flake_dir}#wayland-compositor" > "${env_json}"
+        python3 "${flake_dir}/.github/scripts/export-nix-env.py" tools "${GITHUB_ENV}" "${env_json}"
+
     # Weston has no readiness handshake like Xvfb's `-displayfd`. It binds and
     # listens on its socket in one step, so the socket existing is the
     # readiness condition; the wait is bounded and checks weston is alive.
@@ -26,6 +46,8 @@ runs:
       id: weston
       shell: bash
       run: |
+        set -euo pipefail
+        command -v weston
         runtime_dir="$RUNNER_TEMP/weston-runtime"
         mkdir -m 0700 "$runtime_dir"
         socket="$runtime_dir/wayland-waterkit"

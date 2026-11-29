@@ -71,10 +71,11 @@ jobs:
               - "identity/**"
               - "sharing/**"
               - "utils/build/**"
+              - "flake.nix"
+              - "flake.lock"
               - ".github/workflows/ci.yml"
               - ".github/actions/setup-linux-deps/**"
-              - ".github/actions/apt-install/**"
-              - ".github/apt.conf"
+              - ".github/scripts/export-nix-env.py"
 
   fmt:
     name: Format

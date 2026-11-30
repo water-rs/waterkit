@@ -7598,6 +7598,7 @@ dependencies = [
  "waterkit-fs",
  "waterkit-haptic",
  "waterkit-health",
+ "waterkit-hotkey",
  "waterkit-language",
  "waterkit-location",
  "waterkit-menu",
@@ -8091,6 +8092,23 @@ dependencies = [
  "waterkit-build",
  "waterkit-core",
  "waterkit-fs",
+]
+
+[[package]]
+name = "waterkit-hotkey"
+version = "0.3.0"
+dependencies = [
+ "async-channel",
+ "dispatch2",
+ "futures",
+ "keyboard-types",
+ "objc2 0.6.5",
+ "rustix 1.1.6",
+ "thiserror 2.0.21",
+ "waterkit-core",
+ "windows 0.62.2",
+ "x11rb 0.14.0",
+ "zbus 6.3.0",
 ]
 
 [[package]]

@@ -60,6 +60,10 @@ pub use waterkit_fs as fs;
 #[doc(inline)]
 pub use waterkit_haptic as haptic;
 
+#[cfg(feature = "hotkey")]
+#[doc(inline)]
+pub use waterkit_hotkey as hotkey;
+
 #[cfg(feature = "language")]
 #[doc(inline)]
 pub use waterkit_language as language;

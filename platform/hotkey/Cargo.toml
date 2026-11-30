@@ -1,0 +1,38 @@
+[package]
+name = "waterkit-hotkey"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+description = "Cross-platform system-wide global keyboard shortcut registration"
+keywords = ["hotkey", "shortcut", "keybind", "global-hotkey"]
+categories = ["os", "gui"]
+
+[lints]
+workspace = true
+
+[dependencies]
+waterkit-core.workspace = true
+thiserror.workspace = true
+futures.workspace = true
+async-channel.workspace = true
+keyboard-types.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2.workspace = true
+objc2.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["event"] }
+x11rb.workspace = true
+zbus.workspace = true

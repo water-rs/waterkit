@@ -67,6 +67,7 @@ waterkit-otp = { workspace = true, optional = true }
 waterkit-wallet = { workspace = true, optional = true }
 waterkit-store = { workspace = true, optional = true }
 waterkit-automation = { workspace = true, optional = true }
+waterkit-hotkey = { workspace = true, optional = true }
 
 [dev-dependencies]
 toml = { workspace = true }
@@ -108,6 +109,7 @@ full = [
     "wallet",
     "store",
     "automation",
+    "hotkey",
 ]
 permission = ["dep:waterkit-permission"]
 location = ["dep:waterkit-location", "permission"]
@@ -143,6 +145,7 @@ otp = ["dep:waterkit-otp"]
 wallet = ["dep:waterkit-wallet"]
 store = ["dep:waterkit-store"]
 automation = ["dep:waterkit-automation"]
+hotkey = ["dep:waterkit-hotkey"]
 
 
 [workspace.dependencies]
@@ -200,6 +203,7 @@ waterkit-otp = { path = "identity/otp", version = "0.3.0" }
 waterkit-wallet = { path = "platform/wallet", version = "0.3.0" }
 waterkit-store = { path = "platform/store", version = "0.3.0" }
 waterkit-automation = { path = "platform/automation", version = "0.3.0" }
+waterkit-hotkey = { path = "platform/hotkey", version = "0.3.0" }
 
 # Cross-platform
 enumset = "1.1"

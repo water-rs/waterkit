@@ -222,7 +222,7 @@ jobs:
         run: >
           cargo clippy --locked -p waterkit --target wasm32-unknown-unknown --all-targets
           --no-default-features
-          --features audio,automation,background,bluetooth,calendar,camera,clipboard,codec,contacts,deeplink,dialog,fs,haptic,health,language,location,nfc,otp,permission,regional,screen,secret,sensor,share,speech,video,vision,wallet
+          --features audio,automation,background,bluetooth,calendar,camera,clipboard,codec,contacts,deeplink,dialog,fs,haptic,health,hotkey,language,location,nfc,otp,permission,regional,screen,secret,sensor,share,speech,video,vision,wallet
           -- -D warnings
 
   coverage:

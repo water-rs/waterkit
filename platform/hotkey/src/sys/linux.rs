@@ -9,10 +9,10 @@ use futures::{FutureExt as _, StreamExt as _};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
 use x11rb::connection::Connection as _;
-use x11rb::errors::{ConnectionError, ReplyError};
+use x11rb::errors::ReplyError;
 use x11rb::protocol::ErrorKind;
 use x11rb::protocol::Event;
-use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, Keycode, ModMask};
+use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, Keycode, ModMask, Window};
 use x11rb::rust_connection::RustConnection;
 use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant};
 
@@ -120,7 +120,7 @@ fn variant_str(value: &str) -> Result<OwnedVariant, HotkeyError> {
 }
 
 async fn await_portal_response(
-    mut responses: zbus::SignalStream<'_>,
+    mut responses: zbus::proxy::SignalStream<'_>,
     action: &str,
 ) -> Result<HashMap<String, OwnedVariant>, HotkeyError> {
     let signal = responses.next().await.ok_or_else(|| {
@@ -451,41 +451,7 @@ fn register_x11(
 
     let join = thread::Builder::new()
         .name("waterkit-hotkey-x11".to_owned())
-        .spawn(move || {
-            'pump: loop {
-                loop {
-                    match conn.poll_for_event() {
-                        Ok(Some(Event::KeyPress(ev))) if ev.detail == keycode => {
-                            if sender.send_blocking(HotkeyEvent::now()).is_err() {
-                                break 'pump;
-                            }
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => break,
-                        Err(ConnectionError::IoError(_) | _) => break 'pump,
-                    }
-                }
-
-                let mut fds = [
-                    PollFd::new(conn.stream(), PollFlags::IN),
-                    PollFd::new(&wake_rx, PollFlags::IN | PollFlags::HUP),
-                ];
-                match poll(&mut fds, None) {
-                    Ok(_) => {
-                        if !fds[1].revents().is_empty() {
-                            break;
-                        }
-                    }
-                    Err(Errno::INTR) => {}
-                    Err(_) => break,
-                }
-            }
-
-            for mask in masks {
-                let _ = conn.ungrab_key(keycode, root, mask);
-            }
-            let _ = conn.flush();
-        })
+        .spawn(move || pump_x11_events(&conn, &wake_rx, &sender, keycode, root, &masks))
         .map_err(|err| {
             HotkeyError::Platform(format!("failed to spawn X11 hotkey thread: {err}"))
         })?;
@@ -494,4 +460,47 @@ fn register_x11(
         wake_tx: Some(wake_tx),
         join: Some(join),
     })
+}
+
+fn pump_x11_events(
+    conn: &RustConnection,
+    wake_rx: &UnixStream,
+    sender: &async_channel::Sender<HotkeyEvent>,
+    keycode: Keycode,
+    root: Window,
+    masks: &[ModMask; 4],
+) {
+    'pump: loop {
+        loop {
+            match conn.poll_for_event() {
+                Ok(Some(Event::KeyPress(ev))) if ev.detail == keycode => {
+                    if sender.send_blocking(HotkeyEvent::now()).is_err() {
+                        break 'pump;
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => break 'pump,
+            }
+        }
+
+        let mut fds = [
+            PollFd::new(conn.stream(), PollFlags::IN),
+            PollFd::new(wake_rx, PollFlags::IN | PollFlags::HUP),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {
+                if !fds[1].revents().is_empty() {
+                    break;
+                }
+            }
+            Err(Errno::INTR) => {}
+            Err(_) => break,
+        }
+    }
+
+    for mask in masks {
+        let _ = conn.ungrab_key(keycode, root, *mask);
+    }
+    let _ = conn.flush();
 }

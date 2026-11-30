@@ -451,7 +451,7 @@ fn register_x11(
 
     let join = thread::Builder::new()
         .name("waterkit-hotkey-x11".to_owned())
-        .spawn(move || pump_x11_events(&conn, &wake_rx, &sender, keycode, root, &masks))
+        .spawn(move || pump_x11_events(&conn, &wake_rx, &sender, keycode, root, masks))
         .map_err(|err| {
             HotkeyError::Platform(format!("failed to spawn X11 hotkey thread: {err}"))
         })?;
@@ -468,7 +468,7 @@ fn pump_x11_events(
     sender: &async_channel::Sender<HotkeyEvent>,
     keycode: Keycode,
     root: Window,
-    masks: &[ModMask; 4],
+    masks: [ModMask; 4],
 ) {
     'pump: loop {
         loop {
@@ -500,7 +500,7 @@ fn pump_x11_events(
     }
 
     for mask in masks {
-        let _ = conn.ungrab_key(keycode, root, *mask);
+        let _ = conn.ungrab_key(keycode, root, mask);
     }
     let _ = conn.flush();
 }

@@ -3847,9 +3847,9 @@ dependencies = [
 
 [[package]]
 name = "nami"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb9d0d54676f434e59decc077a6c67ad318933ec1ac7cebaf78204bea41f7d82"
+checksum = "b91ef4b4711eb79a4c8bb20f8ad24fedb33e906fa0436c84ed018fdaf28890dd"
 dependencies = [
  "async-channel",
  "async-io",
@@ -3865,19 +3865,20 @@ dependencies = [
 
 [[package]]
 name = "nami-core"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d15d89a677ebfdd18f7085dabaff2fef8a17e127c79b77f869cab2854bc024d5"
+checksum = "89765c1b91f7be2a76b76fd41733e3e58221ebb94b8f18a64a9ca4d374b9d742"
 dependencies = [
  "kurbo",
 ]
 
 [[package]]
 name = "nami-derive"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5548d158e51d8a5f5a0a278f32d4d6297c15b8c17d2ebbc5c956052c06d6d121"
+checksum = "85f7d6674b71cc6533691c855ff4dbed54d04fc88dd7209c48ece0c3c9560c9c"
 dependencies = [
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 3.0.10",

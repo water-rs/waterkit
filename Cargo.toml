@@ -154,8 +154,8 @@ cbc = "0.2.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 # Reactive primitive used by waterkit-core.
-nami = "0.13"
-nami-core = "0.5"
+nami = "0.14"
+nami-core = "0.6"
 executor-core = { version = "0.7.2", features = ["std"] }
 # Core primitives shared by every functional crate.
 waterkit-core = { path = "core", version = "0.3.0" }

@@ -228,10 +228,6 @@ unsafe extern "system" fn connectivity_hint_changed(
     unsafe { signal(context) };
 }
 
-#[expect(
-    clippy::unused_async,
-    reason = "the desktop watch signature is async because Linux connects to the system bus"
-)]
 pub async fn watch() -> Result<Watch, SystemError> {
     use windows::Win32::NetworkManagement::IpHelper::{
         NotifyIpInterfaceChange, NotifyNetworkConnectivityHintChange, NotifyRouteChange2,

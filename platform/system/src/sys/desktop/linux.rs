@@ -175,9 +175,9 @@ async fn network_manager_watch(
 fn kernel_watch()
 -> Result<impl futures::Stream<Item = Result<(), SystemError>> + Send + 'static, SystemError> {
     use rustix::net::{AddressFamily, SocketFlags, SocketType, netlink::SocketAddrNetlink};
-    let failed = |call: &str, error: &dyn std::fmt::Display| {
+    fn failed(call: &str, error: &dyn std::fmt::Display) -> SystemError {
         SystemError::Platform(format!("{call} on an rtnetlink socket failed: {error}"))
-    };
+    }
     // `None` selects `NETLINK_ROUTE`.
     let socket = rustix::net::socket_with(
         AddressFamily::NETLINK,

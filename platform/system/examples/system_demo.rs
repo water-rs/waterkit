@@ -5,7 +5,7 @@ use waterkit_system::{SystemError, connectivity_changes, load, thermal_state};
 fn main() -> Result<(), SystemError> {
     println!("Checking system info...");
 
-    let net = futures::executor::block_on(connectivity_changes().next())
+    let net = futures::executor::block_on(Box::pin(connectivity_changes()).next())
         .expect("connectivity_changes yields the current state")?;
     println!("Connectivity: {net:?}");
 

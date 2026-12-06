@@ -55,10 +55,6 @@ fn call_helper_object<'local>(
     Ok((!object.is_null()).then_some(object))
 }
 
-#[expect(
-    clippy::unused_async,
-    reason = "the public signature is async on every platform; this one resolves synchronously"
-)]
 async fn connectivity() -> Result<ConnectivityInfo, SystemError> {
     let transport = with_android_context(|env, context| {
         let value = call_helper(
@@ -199,10 +195,6 @@ impl futures::Stream for Watch {
     }
 }
 
-#[expect(
-    clippy::unused_async,
-    reason = "the watch signature is async on every platform that re-reads on a signal"
-)]
 async fn watch() -> Result<Watch, SystemError> {
     with_android_context(|env, context| {
         let (channel, signals) = NativeChannel::<String>::new(env)?;

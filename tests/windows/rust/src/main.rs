@@ -18,7 +18,9 @@ fn main() {
     let _ = futures::executor::block_on(waterkit_store::Store::connect(
         waterkit_store::Catalog::new(),
     ));
-    let _ = futures::executor::block_on(waterkit_system::connectivity());
+    let _ = futures::executor::block_on(futures::StreamExt::next(&mut Box::pin(
+        waterkit_system::connectivity_changes(),
+    )));
     let _ = waterkit_system::thermal_state();
     let _ = futures::executor::block_on(waterkit_system::load());
     std::mem::drop(waterkit_passkey::is_available());

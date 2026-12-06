@@ -498,7 +498,10 @@ async fn record_secret(report: &mut TestReport) {
 
 #[cfg(feature = "system")]
 async fn record_system(report: &mut TestReport) {
-    match waterkit::system::connectivity().await {
+    let current = futures::StreamExt::next(&mut Box::pin(waterkit::system::connectivity_changes()))
+        .await
+        .expect("connectivity_changes yields the current state");
+    match current {
         Ok(connectivity) => report.push(TestCase::passed_with_message(
             "system.connectivity",
             format!("connection_type={:?}", connectivity.connection_type()),

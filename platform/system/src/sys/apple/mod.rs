@@ -3,10 +3,13 @@
 //! second copy of `objc2`/`block2`/`objc2-encode` into every consumer).
 
 use core::ffi::c_void;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use core::time::Duration;
-use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+
+use futures::channel::mpsc;
+use futures::{Stream, StreamExt, future, stream};
 
 use block2::{Block, RcBlock};
 use dispatch2::{DispatchQueue, DispatchQueueAttr};
@@ -87,24 +90,98 @@ unsafe extern "C-unwind" {
     );
 }
 
-/// Owning `nw_path_monitor_t`: `Drop` cancels the monitor and releases it.
-struct PathMonitor(NonNull<NwPathMonitor>);
-
-/// Cancels then releases the monitor. Callable both from `Drop` and as a
-/// `dispatch_async_f` work item (the deferred release path used from inside
-/// the update handler).
+/// Cancels then releases a `nw_path_monitor_t`. Runs as a `dispatch_async_f`
+/// work item on the monitor's own serial queue, so it never overlaps an update
+/// handler invocation.
 extern "C-unwind" fn release_path_monitor(context: *mut c_void) {
-    // SAFETY: `context` is the `nw_path_monitor_t` a `PathMonitor` or its
-    // update handler handed over.
+    // SAFETY: `context` is the `nw_path_monitor_t` a `PathMonitor` handed over
+    // on drop; nothing else uses it afterwards.
     unsafe {
         nw_path_monitor_cancel(context.cast::<NwPathMonitor>());
         nw_release(context);
     }
 }
 
+/// A running `nw_path_monitor_t` and the serial queue its update handler runs
+/// on. Dropping it cancels and releases the monitor on that queue.
+struct PathMonitor {
+    monitor: NonNull<NwPathMonitor>,
+    queue: dispatch2::DispatchRetained<DispatchQueue>,
+}
+
+// SAFETY: `Network.framework` objects are reference-counted and their cancel
+// and release calls are callable from any thread; the monitor is only touched
+// again by the work item `Drop` schedules on its queue.
+unsafe impl Send for PathMonitor {}
+
+impl PathMonitor {
+    /// Starts a monitor whose update handler passes each path's reading to
+    /// `report`. `Network.framework` delivers the current path first.
+    fn start(report: impl Fn(ConnectivityInfo) + Send + 'static) -> Result<Self, SystemError> {
+        // SAFETY: a null return means monitor creation failed.
+        let monitor = NonNull::new(unsafe { nw_path_monitor_create() })
+            .ok_or_else(|| SystemError::Platform("nw_path_monitor_create returned null".into()))?;
+        let queue = DispatchQueue::new("waterkit.system.connectivity", DispatchQueueAttr::SERIAL);
+        let update_handler = RcBlock::new(move |path: *mut c_void| {
+            let (connection_type, is_connected) = read_path(path.cast::<NwPath>());
+            report(ConnectivityInfo::new(connection_type, is_connected));
+        });
+        let ptr = monitor.as_ptr();
+        // SAFETY: the monitor copies `update_handler` and invokes it only on
+        // `queue`, which serialises the invocations.
+        unsafe {
+            nw_path_monitor_set_update_handler(ptr, &update_handler);
+            nw_path_monitor_set_queue(ptr, &queue);
+            nw_path_monitor_start(ptr);
+        }
+        Ok(Self { monitor, queue })
+    }
+}
+
 impl Drop for PathMonitor {
     fn drop(&mut self) {
-        release_path_monitor(self.0.as_ptr().cast());
+        // SAFETY: the work item takes over the monitor; `self` never touches
+        // it again.
+        unsafe {
+            dispatch_async_f(
+                &self.queue,
+                self.monitor.as_ptr().cast(),
+                release_path_monitor,
+            );
+        }
+    }
+}
+
+/// The path monitor's readings, for as long as the stream lives.
+struct PathChanges {
+    _monitor: PathMonitor,
+    readings: mpsc::UnboundedReceiver<ConnectivityInfo>,
+}
+
+impl Stream for PathChanges {
+    type Item = Result<ConnectivityInfo, SystemError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.readings
+            .poll_next_unpin(cx)
+            .map(|reading| reading.map(Ok))
+    }
+}
+
+pub fn connectivity_changes()
+-> impl Stream<Item = Result<ConnectivityInfo, SystemError>> + Send + 'static {
+    let (sender, readings) = mpsc::unbounded();
+    match PathMonitor::start(move |info| {
+        // A closed receiver means the stream is being dropped, which also
+        // schedules the monitor's release.
+        let _ = sender.unbounded_send(info);
+    }) {
+        Ok(monitor) => PathChanges {
+            _monitor: monitor,
+            readings,
+        }
+        .left_stream(),
+        Err(error) => stream::once(future::ready(Err(error))).right_stream(),
     }
 }
 
@@ -132,52 +209,6 @@ fn read_path(path: *mut NwPath) -> (ConnectionType, bool) {
         ConnectionType::Other
     };
     (connection_type, true)
-}
-
-pub async fn connectivity() -> Result<ConnectivityInfo, SystemError> {
-    let (tx, rx) = futures::channel::oneshot::channel();
-    {
-        // Everything dispatch/object-shaped lives in this scope and ends
-        // before the `.await`; only the `Send` oneshot receiver crosses it.
-        let monitor = PathMonitor(
-            // SAFETY: a null return means monitor creation failed.
-            NonNull::new(unsafe { nw_path_monitor_create() }).ok_or_else(|| {
-                SystemError::Platform("nw_path_monitor_create returned null".into())
-            })?,
-        );
-        let queue = DispatchQueue::new("waterkit.system.connectivity", DispatchQueueAttr::SERIAL);
-        let ptr = monitor.0.as_ptr();
-        let tx = Arc::new(Mutex::new(Some(tx)));
-        let update_handler = {
-            let tx = Arc::clone(&tx);
-            let queue = queue.clone();
-            RcBlock::new(move |path: *mut c_void| {
-                let report = read_path(path.cast::<NwPath>());
-                let tx = tx.lock().expect("connectivity sender lock").take();
-                if let Some(tx) = tx {
-                    // The first report is the snapshot. Schedule the deferred
-                    // release on the same serial queue: it runs after this
-                    // callback, cancels the monitor, and frees it. Sending
-                    // happens unconditionally so a dropped receiver still
-                    // tears the monitor down.
-                    unsafe { dispatch_async_f(&queue, ptr.cast(), release_path_monitor) };
-                    let _ = tx.send(report);
-                }
-            })
-        };
-        // SAFETY: `queue` serialises handler invocations; `update_handler` is
-        // copied by the monitor and invoked only there.
-        unsafe { nw_path_monitor_set_update_handler(ptr, &update_handler) };
-        unsafe { nw_path_monitor_set_queue(ptr, &queue) };
-        unsafe { nw_path_monitor_start(ptr) };
-        // The monitor's lifetime is now owned by the update handler's
-        // deferred release — `Drop` must not run.
-        let _ = ManuallyDrop::new(monitor);
-    }
-    let (connection_type, is_connected) = rx
-        .await
-        .expect("the monitor's update handler always answers");
-    Ok(ConnectivityInfo::new(connection_type, is_connected))
 }
 
 pub fn thermal_state() -> Result<Option<ThermalState>, SystemError> {

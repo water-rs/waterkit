@@ -1,9 +1,15 @@
 //! System information and status.
 //!
-//! Snapshot APIs ([`connectivity`], [`thermal_state`], [`load`]) return
-//! the current value at the moment of the call. A future revision will
-//! pair each with a `Subscribed<T>`-returning variant once platform
-//! change-listeners are wired in.
+//! Connectivity is continuous state: [`connectivity`] returns a
+//! [`Connectivity`] whose [`Subscribed`] view follows every change, and
+//! [`connectivity_changes`] yields the same values as a `Send` stream for
+//! code without a home-thread executor, such as a background service.
+//! `Subscribed<T>` is `!Send` and needs a `LocalExecutor` polling the thread
+//! that created it, which such code does not have; the stream is the
+//! documented exception to the workspace rule that continuous state is
+//! `Subscribed`.
+//!
+//! [`thermal_state`] and [`load`] return the value at the moment of the call.
 //!
 //! Every query returns [`SystemError`] when the platform bridge fails. A value
 //! the device does not offer at all is a typed outcome instead: an `Option`
@@ -13,7 +19,8 @@
 //!
 //! # Android
 //!
-//! [`connectivity`] reads the active network, which requires the application
+//! [`connectivity`] and [`connectivity_changes`] follow the default network,
+//! which requires the application
 //! manifest to declare `android.permission.ACCESS_NETWORK_STATE`; without it the
 //! query fails with [`SystemError::Platform`].
 
@@ -21,6 +28,9 @@
 #![warn(missing_debug_implementations)]
 
 mod sys;
+
+use futures::{Stream, StreamExt, future};
+use waterkit_core::{Subscribed, subscribed};
 
 /// Failure while querying system information.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -53,7 +63,7 @@ pub enum ConnectionType {
 }
 
 /// Information about network connectivity.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ConnectivityInfo {
     connection_type: ConnectionType,
@@ -140,14 +150,113 @@ impl SystemLoad {
     }
 }
 
-/// Snapshot of the current network connectivity.
+/// The device's connectivity, followed as it changes.
+///
+/// Dropping it stops following: the platform listener is released.
+#[derive(Debug)]
+pub struct Connectivity {
+    current: Subscribed<ConnectivityInfo>,
+    _follow: executor_core::AnyExecutorTask<()>,
+}
+
+impl Connectivity {
+    /// The current connectivity, updated on every change.
+    #[must_use]
+    pub const fn current(&self) -> &Subscribed<ConnectivityInfo> {
+        &self.current
+    }
+}
+
+/// Follows the device's connectivity.
+///
+/// Resolves once the platform reports the current state. A platform failure
+/// while following is logged and ends the updates; the last value stays.
 ///
 /// # Errors
 ///
 /// Returns [`SystemError::Platform`] if the platform's network service cannot
-/// be queried.
-pub async fn connectivity() -> Result<ConnectivityInfo, SystemError> {
-    sys::connectivity().await
+/// be queried or watched.
+///
+/// # Panics
+///
+/// Panics if no `executor_core` global executor is set, or no `LocalExecutor`
+/// polls the calling thread; inside a waterui app both are.
+pub async fn connectivity() -> Result<Connectivity, SystemError> {
+    let mut changes = Box::pin(connectivity_changes());
+    let initial = changes
+        .next()
+        .await
+        .expect("connectivity_changes yields the current state before ending")?;
+    let (current, sink) = subscribed(initial);
+    let follow = executor_core::spawn(async move {
+        while let Some(change) = changes.next().await {
+            match change {
+                Ok(info) => sink.set(info),
+                Err(error) => {
+                    tracing::error!(%error, "connectivity updates stopped");
+                    return;
+                }
+            }
+        }
+    });
+    Ok(Connectivity {
+        current,
+        _follow: follow,
+    })
+}
+
+/// The device's connectivity as a stream: the current state first, then
+/// each value that differs from the one before it.
+///
+/// The platform listener lives as long as the stream. After an error item the
+/// stream ends.
+pub fn connectivity_changes()
+-> impl Stream<Item = Result<ConnectivityInfo, SystemError>> + Send + 'static {
+    sys::connectivity_changes()
+        .scan(Follow::default(), |follow, change| {
+            future::ready(match follow.next(change) {
+                Step::End => None,
+                Step::Skip => Some(None),
+                Step::Yield(item) => Some(Some(item)),
+            })
+        })
+        .filter_map(future::ready)
+}
+
+/// Deduplication and end-on-error state behind [`connectivity_changes`].
+#[derive(Debug, Default)]
+struct Follow {
+    last: Option<ConnectivityInfo>,
+    ended: bool,
+}
+
+/// What [`Follow`] does with one platform reading.
+#[derive(Debug)]
+enum Step {
+    /// The stream already yielded an error; it ends.
+    End,
+    /// The reading equals the last one yielded.
+    Skip,
+    Yield(Result<ConnectivityInfo, SystemError>),
+}
+
+impl Follow {
+    fn next(&mut self, change: Result<ConnectivityInfo, SystemError>) -> Step {
+        if self.ended {
+            return Step::End;
+        }
+        match change {
+            Ok(info) if self.last.as_ref() == Some(&info) => Step::Skip,
+            Ok(info) => {
+                self.last = Some(info.clone());
+                Step::Yield(Ok(info))
+            }
+            Err(error) => {
+                self.ended = true;
+                Step::Yield(Err(error))
+            }
+        }
+    }
 }
 
 /// Snapshot of the current thermal state.
@@ -172,4 +281,38 @@ pub fn thermal_state() -> Result<Option<ThermalState>, SystemError> {
 /// cannot be read.
 pub async fn load() -> Result<SystemLoad, SystemError> {
     sys::load().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(connection_type: ConnectionType) -> ConnectivityInfo {
+        ConnectivityInfo::new(connection_type, connection_type != ConnectionType::None)
+    }
+
+    #[test]
+    fn follow_skips_repeats_and_ends_after_an_error() {
+        let mut follow = Follow::default();
+        assert!(matches!(
+            follow.next(Ok(info(ConnectionType::Wifi))),
+            Step::Yield(Ok(_))
+        ));
+        assert!(matches!(
+            follow.next(Ok(info(ConnectionType::Wifi))),
+            Step::Skip
+        ));
+        assert!(matches!(
+            follow.next(Ok(info(ConnectionType::Cellular))),
+            Step::Yield(Ok(reading)) if reading.connection_type() == ConnectionType::Cellular
+        ));
+        assert!(matches!(
+            follow.next(Err(SystemError::Platform("lost".into()))),
+            Step::Yield(Err(_))
+        ));
+        assert!(matches!(
+            follow.next(Ok(info(ConnectionType::Wifi))),
+            Step::End
+        ));
+    }
 }

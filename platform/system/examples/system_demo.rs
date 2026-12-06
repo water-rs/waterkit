@@ -1,10 +1,12 @@
 //! System info demo.
-use waterkit_system::{SystemError, connectivity, load, thermal_state};
+use futures::StreamExt;
+use waterkit_system::{SystemError, connectivity_changes, load, thermal_state};
 
 fn main() -> Result<(), SystemError> {
     println!("Checking system info...");
 
-    let net = futures::executor::block_on(connectivity())?;
+    let net = futures::executor::block_on(connectivity_changes().next())
+        .expect("connectivity_changes yields the current state")?;
     println!("Connectivity: {net:?}");
 
     match thermal_state()? {

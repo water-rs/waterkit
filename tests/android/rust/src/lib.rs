@@ -1008,7 +1008,7 @@ struct Harness<'h, 'local> {
     files_dir: std::path::PathBuf,
     #[cfg(feature = "otp")]
     sms_delivery: bool,
-    #[cfg(feature = "dialog")]
+    #[cfg(any(feature = "dialog", feature = "system"))]
     interactive: bool,
     runtime: &'h tokio::runtime::Runtime,
     report: TestReport,
@@ -1027,7 +1027,7 @@ impl<'h, 'local> Harness<'h, 'local> {
     ) -> Result<Self, TestReport> {
         #[cfg(not(feature = "otp"))]
         let _ = sms_delivery;
-        #[cfg(not(feature = "dialog"))]
+        #[cfg(not(any(feature = "dialog", feature = "system")))]
         let _ = interactive;
         let global_activity = match env.new_global_ref(activity) {
             Ok(value) => value,
@@ -1054,7 +1054,7 @@ impl<'h, 'local> Harness<'h, 'local> {
             files_dir,
             #[cfg(feature = "otp")]
             sms_delivery,
-            #[cfg(feature = "dialog")]
+            #[cfg(any(feature = "dialog", feature = "system"))]
             interactive,
             runtime,
             report,
@@ -1125,7 +1125,10 @@ const RECORDERS: &[Recorder] = &[
     #[cfg(feature = "secret")]
     |h| record_android_secret(&mut h.report, h.env, h.activity.as_obj()),
     #[cfg(feature = "system")]
-    |h| h.runtime.block_on(record_android_system(&mut h.report)),
+    |h| {
+        h.runtime
+            .block_on(record_android_system(&mut h.report, h.interactive))
+    },
     #[cfg(feature = "background")]
     |h| record_android_background(&mut h.report),
     #[cfg(feature = "passkey")]
@@ -2486,11 +2489,74 @@ fn record_android_secret(report: &mut TestReport, env: &mut Env<'_>, activity: &
     }
 }
 
+/// How long the interactive run waits for the default network to change.
 #[cfg(feature = "system")]
-async fn record_android_system(report: &mut TestReport) {
+const CONNECTIVITY_CHANGE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Waits for a reading that differs from `first`, which the person running the
+/// interactive harness causes by switching the default network.
+#[cfg(feature = "system")]
+async fn follow_connectivity_change(
+    first: Option<&waterkit_content::system::ConnectivityInfo>,
+    changes: &mut (
+             impl futures::Stream<
+        Item = Result<
+            waterkit_content::system::ConnectivityInfo,
+            waterkit_content::system::SystemError,
+        >,
+    > + Unpin
+         ),
+) -> TestCase {
+    use futures::StreamExt as _;
+    let Some(first) = first else {
+        return TestCase::failed("system.connectivity_changes", "no current state to follow");
+    };
+    let next = futures::future::select(
+        changes.next(),
+        futures_timer::Delay::new(CONNECTIVITY_CHANGE_WINDOW),
+    )
+    .await;
+    match next {
+        futures::future::Either::Left((Some(Ok(next)), _)) => TestCase::passed_with_message(
+            "system.connectivity_changes",
+            format!(
+                "{:?} -> {:?}",
+                first.connection_type(),
+                next.connection_type()
+            ),
+        ),
+        futures::future::Either::Left((Some(Err(error)), _)) => {
+            TestCase::failed("system.connectivity_changes", error.to_string())
+        }
+        futures::future::Either::Left((None, _)) => {
+            TestCase::failed("system.connectivity_changes", "the stream ended")
+        }
+        futures::future::Either::Right(_) => TestCase::failed(
+            "system.connectivity_changes",
+            format!("no change within {CONNECTIVITY_CHANGE_WINDOW:?}"),
+        ),
+    }
+}
+
+#[cfg(feature = "system")]
+async fn record_android_system(report: &mut TestReport, interactive: bool) {
+    use futures::StreamExt as _;
     use waterkit_content::system;
 
-    report.push(match system::connectivity().await {
+    let mut changes = Box::pin(system::connectivity_changes());
+    let current = changes
+        .next()
+        .await
+        .expect("connectivity_changes yields the current state");
+    if interactive {
+        report.push(follow_connectivity_change(current.as_ref().ok(), &mut changes).await);
+    } else {
+        report.push(TestCase::skipped(
+            "system.connectivity_changes",
+            "following a change needs the device's default network to change during the run",
+        ));
+    }
+    report.push(match current {
         Ok(info) => TestCase::passed_with_message(
             "system.connectivity",
             format!(

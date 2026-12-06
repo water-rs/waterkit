@@ -8501,8 +8501,10 @@ dependencies = [
 name = "waterkit-system"
 version = "0.3.0"
 dependencies = [
+ "async-io",
  "block2 0.6.2",
  "dispatch2",
+ "executor-core",
  "futures",
  "futures-timer",
  "jni",
@@ -8510,10 +8512,12 @@ dependencies = [
  "mach2 0.7.0",
  "ndk-context",
  "objc2-foundation 0.3.2",
+ "rustix 1.1.6",
  "sysinfo",
  "thiserror 2.0.21",
  "tracing",
  "waterkit-build",
+ "waterkit-core",
  "windows 0.62.2",
  "zbus 6.3.0",
 ]
@@ -8543,6 +8547,7 @@ version = "0.1.0"
 dependencies = [
  "android_logger",
  "futures",
+ "futures-timer",
  "image",
  "jni",
  "log",

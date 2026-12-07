@@ -11,25 +11,28 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_graphics::kCGColorSpaceITUR_2100_PQ;
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetIOSurface,
     CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, kCVPixelFormatType_32BGRA,
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_ARGB2101010LEPacked,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_ARGB2101010LEPacked,
 };
 use objc2_foundation::{NSError, NSObjectProtocol};
 use objc2_io_surface::IOSurfaceRef;
 use objc2_screen_capture_kit::{
-    SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
-    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+    SCCaptureDynamicRange, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
+    SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
 };
 
 use super::macos::{
     capture_error, display_filter, dropped_completion, find_display, require_screen_capture_access,
 };
 use crate::Error;
-use crate::display_stream::{DisplayStreamConfig, PixelBuffer, PixelFormat};
+use crate::display_stream::{CaptureDynamicRange, DisplayStreamConfig, PixelBuffer, PixelFormat};
 
 /// Surfaces the stream may have out at once: the most `SCStreamConfiguration`
 /// accepts. A frame keeps its surface until the caller drops it.
@@ -46,6 +49,16 @@ const fn four_cc(format: PixelFormat) -> u32 {
         PixelFormat::Bgr10a2 => kCVPixelFormatType_ARGB2101010LEPacked,
         PixelFormat::Ycbcr420Video => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
         PixelFormat::Ycbcr420Full => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        PixelFormat::Ycbcr420TenBitVideo => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        PixelFormat::Ycbcr420TenBitFull => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+    }
+}
+
+const fn sc_dynamic_range(range: CaptureDynamicRange) -> SCCaptureDynamicRange {
+    match range {
+        CaptureDynamicRange::Sdr => SCCaptureDynamicRange::SDR,
+        CaptureDynamicRange::HdrLocalDisplay => SCCaptureDynamicRange::HDRLocalDisplay,
+        CaptureDynamicRange::HdrCanonicalDisplay => SCCaptureDynamicRange::HDRCanonicalDisplay,
     }
 }
 
@@ -59,10 +72,36 @@ fn pixel_format(four_cc: u32) -> PixelFormat {
         kCVPixelFormatType_ARGB2101010LEPacked => PixelFormat::Bgr10a2,
         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => PixelFormat::Ycbcr420Video,
         kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => PixelFormat::Ycbcr420Full,
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange => PixelFormat::Ycbcr420TenBitVideo,
+        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange => PixelFormat::Ycbcr420TenBitFull,
         other => panic!(
             "ScreenCaptureKit delivered pixel format {other:#010x}, which no DisplayStreamConfig requests"
         ),
     }
+}
+
+fn build_stream_configuration(config: &DisplayStreamConfig) -> Retained<SCStreamConfiguration> {
+    // SAFETY: `SCStreamConfiguration` is a plain data object.
+    let configuration = unsafe { SCStreamConfiguration::new() };
+    let frame_rate =
+        i32::try_from(config.frame_rate.get()).expect("a frame rate fits a CMTimeScale");
+    // SAFETY: setters on a live configuration object; `CMTime::new` builds a
+    // plain value, and `kCGColorSpaceITUR_2100_PQ` is a static `CFString`.
+    unsafe {
+        configuration
+            .setWidth(usize::try_from(config.width.get()).expect("a u32 width fits usize"));
+        configuration
+            .setHeight(usize::try_from(config.height.get()).expect("a u32 height fits usize"));
+        configuration.setPixelFormat(four_cc(config.pixel_format));
+        configuration.setMinimumFrameInterval(CMTime::new(1, frame_rate));
+        configuration.setQueueDepth(isize::from(QUEUE_DEPTH));
+        configuration.setShowsCursor(config.shows_cursor);
+        configuration.setCaptureDynamicRange(sc_dynamic_range(config.dynamic_range));
+        if config.dynamic_range == CaptureDynamicRange::HdrCanonicalDisplay {
+            configuration.setColorSpaceName(kCGColorSpaceITUR_2100_PQ);
+        }
+    }
+    configuration
 }
 
 /// A presentation timestamp on the host clock as nanoseconds since boot.
@@ -252,21 +291,7 @@ impl Capture {
     ) -> Result<Self, Error> {
         let display = find_display(content, display_id)?;
         let filter = display_filter(&display);
-        // SAFETY: `SCStreamConfiguration` is a plain data object.
-        let configuration = unsafe { SCStreamConfiguration::new() };
-        let frame_rate =
-            i32::try_from(config.frame_rate.get()).expect("a frame rate fits a CMTimeScale");
-        // SAFETY: setters on a live configuration object; `CMTime::new` builds
-        // a plain value.
-        unsafe {
-            configuration
-                .setWidth(usize::try_from(config.width.get()).expect("a u32 width fits usize"));
-            configuration
-                .setHeight(usize::try_from(config.height.get()).expect("a u32 height fits usize"));
-            configuration.setPixelFormat(four_cc(config.pixel_format));
-            configuration.setMinimumFrameInterval(CMTime::new(1, frame_rate));
-            configuration.setQueueDepth(isize::from(QUEUE_DEPTH));
-        }
+        let configuration = build_stream_configuration(config);
         let output = StreamOutput::new(frames);
         // SAFETY: `filter`, `configuration` and `output` are live; the stream
         // copies its configuration.
@@ -434,6 +459,30 @@ impl DisplayStreamInner {
         self.running = false;
         Ok(())
     }
+
+    pub async fn update_config(&mut self, config: DisplayStreamConfig) -> Result<(), Error> {
+        const CONTEXT: &str = "SCStream updateConfiguration";
+        let replied = {
+            let configuration = build_stream_configuration(&config);
+            let (reply, replied) = reply::<()>(CONTEXT);
+            let block = RcBlock::new(move |error: *mut NSError| {
+                // SAFETY: a non-null `error` is valid for the callback's
+                // duration.
+                let result = unsafe { error.as_ref() }
+                    .map_or(Ok(()), |error| Err(capture_error(CONTEXT, error)));
+                reply.send(result);
+            });
+            // SAFETY: `configuration` and `block` are valid; the stream keeps
+            // its own copy of both.
+            unsafe {
+                self.capture
+                    .stream
+                    .updateConfiguration_completionHandler(&configuration, Some(&block));
+            }
+            replied
+        };
+        replied.wait().await
+    }
 }
 
 impl Drop for DisplayStreamInner {
@@ -442,6 +491,56 @@ impl Drop for DisplayStreamInner {
         if self.running {
             // SAFETY: stopping a running stream with no completion is valid.
             unsafe { self.capture.stream.stopCaptureWithCompletionHandler(None) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroU32;
+
+    use super::*;
+
+    #[test]
+    fn pixel_format_four_cc_round_trips() {
+        for format in [
+            PixelFormat::Bgra8,
+            PixelFormat::Bgr10a2,
+            PixelFormat::Ycbcr420Video,
+            PixelFormat::Ycbcr420Full,
+            PixelFormat::Ycbcr420TenBitVideo,
+            PixelFormat::Ycbcr420TenBitFull,
+        ] {
+            assert_eq!(pixel_format(four_cc(format)), format);
+        }
+    }
+
+    #[test]
+    fn build_stream_configuration_applies_hdr_p010_and_cursor() {
+        let config = DisplayStreamConfig::new(
+            NonZeroU32::new(2752).expect("non-zero"),
+            NonZeroU32::new(2064).expect("non-zero"),
+        )
+        .frame_rate(NonZeroU32::new(60).expect("non-zero"))
+        .pixel_format(PixelFormat::Ycbcr420TenBitVideo)
+        .dynamic_range(CaptureDynamicRange::HdrCanonicalDisplay)
+        .shows_cursor(false);
+
+        let sc = build_stream_configuration(&config);
+        // SAFETY: getters on a live `SCStreamConfiguration`.
+        unsafe {
+            assert_eq!(sc.width(), 2752);
+            assert_eq!(sc.height(), 2064);
+            assert_eq!(
+                sc.pixelFormat(),
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            );
+            assert!(!sc.showsCursor());
+            assert_eq!(
+                sc.captureDynamicRange(),
+                SCCaptureDynamicRange::HDRCanonicalDisplay
+            );
+            assert_eq!(&*sc.colorSpaceName(), kCGColorSpaceITUR_2100_PQ);
         }
     }
 }

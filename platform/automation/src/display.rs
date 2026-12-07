@@ -29,7 +29,7 @@ use crate::error::platform;
 use crate::framework::Framework;
 use crate::skylight::DisplayLists;
 use crate::topology::{self, Presence};
-use crate::{DisplayState, Error, run_loop};
+use crate::{DisplayState, Error, Rect, run_loop};
 
 /// Vendor id the displays carry: outside the ids assigned to real vendors.
 const VENDOR_ID: u32 = 0xF0F0;
@@ -56,6 +56,12 @@ const MILLIMETRES_PER_INCH: f64 = 25.4;
 /// The encoding of `-[SLWindowMirroringManager extend:]` the call is written
 /// against: returns `BOOL`, takes one object.
 const EXTEND_ENCODING: &CStr = c"B24@0:8@16";
+/// The encoding of `-[CGVirtualDisplayMode setTransferFunction:]`: void, `unsigned int`.
+const TRANSFER_FUNCTION_ENCODING: &CStr = c"v20@0:8I16";
+/// The encoding of `-[CGVirtualDisplaySettings setIsReference:]`: void, `BOOL`.
+const IS_REFERENCE_ENCODING: &CStr = c"v20@0:8B16";
+/// `CGVirtualDisplayMode.transferFunction` value that enables HDR (EDR headroom 5.0; 10.0 with `isReference = YES`).
+const HDR_TRANSFER_FUNCTION: u32 = 1;
 
 /// The default for [`VirtualDisplayConfig::online_timeout`].
 const DEFAULT_ONLINE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -80,21 +86,121 @@ impl BackingScale {
     }
 }
 
+/// Dynamic range mode advertised by a [`VirtualDisplay`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum DynamicRange {
+    /// Standard dynamic range (EDR headroom 1.0).
+    #[default]
+    Sdr,
+    /// High dynamic range (`CGVirtualDisplayMode.transferFunction = 1`, EDR headroom 5.0).
+    Hdr,
+    /// High dynamic range reference mode (`transferFunction = 1` + `isReference = YES`, EDR headroom 10.0).
+    HdrReference,
+}
+
+/// Resolution, backing scale, refresh rate, and dynamic range of a [`VirtualDisplay`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VirtualDisplayMode {
+    width: NonZeroU32,
+    height: NonZeroU32,
+    scale: BackingScale,
+    refresh_rate: RefreshRate,
+    dynamic_range: DynamicRange,
+}
+
+impl VirtualDisplayMode {
+    /// A mode of `width`x`height` points at 2x backing scale, 60 Hz, and SDR.
+    #[must_use]
+    pub const fn new(width: NonZeroU32, height: NonZeroU32) -> Self {
+        Self {
+            width,
+            height,
+            scale: BackingScale::X2,
+            refresh_rate: RefreshRate::new_unchecked(60.0),
+            dynamic_range: DynamicRange::Sdr,
+        }
+    }
+
+    /// Sets the backing scale.
+    #[must_use]
+    pub const fn scale(mut self, scale: BackingScale) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Sets the refresh rate.
+    #[must_use]
+    pub const fn refresh_rate(mut self, refresh_rate: RefreshRate) -> Self {
+        self.refresh_rate = refresh_rate;
+        self
+    }
+
+    /// Sets the dynamic range.
+    #[must_use]
+    pub const fn dynamic_range(mut self, dynamic_range: DynamicRange) -> Self {
+        self.dynamic_range = dynamic_range;
+        self
+    }
+
+    /// Width in points.
+    #[must_use]
+    pub const fn width(&self) -> NonZeroU32 {
+        self.width
+    }
+
+    /// Height in points.
+    #[must_use]
+    pub const fn height(&self) -> NonZeroU32 {
+        self.height
+    }
+
+    /// The backing scale.
+    #[must_use]
+    pub const fn scale_factor(&self) -> BackingScale {
+        self.scale
+    }
+
+    /// The refresh rate.
+    #[must_use]
+    pub const fn rate(&self) -> RefreshRate {
+        self.refresh_rate
+    }
+
+    /// The dynamic range.
+    #[must_use]
+    pub const fn range(&self) -> DynamicRange {
+        self.dynamic_range
+    }
+
+    /// Pixel dimensions (`width * scale`, `height * scale`), checked against `u32` overflow.
+    fn pixels(&self) -> Result<(NonZeroU32, NonZeroU32), Error> {
+        let scale = NonZeroU32::new(self.scale.factor()).expect("backing scales are non-zero");
+        let overflow = || Error::SizeOverflow {
+            width: self.width.get(),
+            height: self.height.get(),
+            scale: scale.get(),
+        };
+        Ok((
+            self.width.checked_mul(scale).ok_or_else(overflow)?,
+            self.height.checked_mul(scale).ok_or_else(overflow)?,
+        ))
+    }
+}
+
 /// What a [`VirtualDisplay`] looks like.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VirtualDisplayConfig {
     name: String,
-    width: NonZeroU32,
-    height: NonZeroU32,
     serial: u32,
-    scale: BackingScale,
-    refresh_rate: RefreshRate,
+    mode: VirtualDisplayMode,
+    max_pixels: Option<(NonZeroU32, NonZeroU32)>,
     online_timeout: Duration,
 }
 
 impl VirtualDisplayConfig {
-    /// A display called `name`, `width`x`height` points at 2x backing scale
-    /// and 60 Hz.
+    /// A display called `name`, `width`x`height` points at 2x backing scale,
+    /// 60 Hz, and SDR.
     ///
     /// The system keeps a display's arrangement and settings by its serial
     /// number: reusing `serial` brings a display back where it was, a new one
@@ -108,11 +214,9 @@ impl VirtualDisplayConfig {
     ) -> Self {
         Self {
             name: name.into(),
-            width,
-            height,
             serial,
-            scale: BackingScale::X2,
-            refresh_rate: RefreshRate::new_unchecked(60.0),
+            mode: VirtualDisplayMode::new(width, height),
+            max_pixels: None,
             online_timeout: DEFAULT_ONLINE_TIMEOUT,
         }
     }
@@ -120,14 +224,33 @@ impl VirtualDisplayConfig {
     /// The backing scale.
     #[must_use]
     pub const fn scale(mut self, scale: BackingScale) -> Self {
-        self.scale = scale;
+        self.mode = self.mode.scale(scale);
         self
     }
 
     /// The refresh rate.
     #[must_use]
     pub const fn refresh_rate(mut self, refresh_rate: RefreshRate) -> Self {
-        self.refresh_rate = refresh_rate;
+        self.mode = self.mode.refresh_rate(refresh_rate);
+        self
+    }
+
+    /// The dynamic range (SDR by default).
+    #[must_use]
+    pub const fn dynamic_range(mut self, dynamic_range: DynamicRange) -> Self {
+        self.mode = self.mode.dynamic_range(dynamic_range);
+        self
+    }
+
+    /// Maximum pixel dimensions the virtual display descriptor declares.
+    ///
+    /// Defaults to the initial mode's pixel dimensions. Set this larger when
+    /// calling [`VirtualDisplay::apply_mode`] later with wider or taller modes
+    /// (for example rotating between landscape and portrait). Values smaller
+    /// than the initial mode are raised to fit the initial mode.
+    #[must_use]
+    pub const fn max_pixels(mut self, width: NonZeroU32, height: NonZeroU32) -> Self {
+        self.max_pixels = Some((width, height));
         self
     }
 
@@ -141,18 +264,25 @@ impl VirtualDisplayConfig {
         self
     }
 
+    /// The initial [`VirtualDisplayMode`] described by this configuration.
+    #[must_use]
+    pub const fn mode(&self) -> VirtualDisplayMode {
+        self.mode
+    }
+
     /// The size in pixels: the points times the backing scale.
     fn pixels(&self) -> Result<(NonZeroU32, NonZeroU32), Error> {
-        let scale = NonZeroU32::new(self.scale.factor()).expect("backing scales are non-zero");
-        let overflow = || Error::SizeOverflow {
-            width: self.width.get(),
-            height: self.height.get(),
-            scale: scale.get(),
-        };
-        Ok((
-            self.width.checked_mul(scale).ok_or_else(overflow)?,
-            self.height.checked_mul(scale).ok_or_else(overflow)?,
-        ))
+        self.mode.pixels()
+    }
+
+    /// Maximum pixel dimensions declared on `CGVirtualDisplayDescriptor`,
+    /// always at least the initial mode's pixels.
+    fn effective_max_pixels(&self) -> Result<(NonZeroU32, NonZeroU32), Error> {
+        let (init_w, init_h) = self.pixels()?;
+        Ok(match self.max_pixels {
+            Some((max_w, max_h)) => (init_w.max(max_w), init_h.max(max_h)),
+            None => (init_w, init_h),
+        })
     }
 }
 
@@ -286,7 +416,7 @@ fn stand_in_config(
     // `CGDisplayModeGetRefreshRate` reports 0 for a display that states no
     // rate.
     let refresh_rate = if hertz == 0.0 {
-        config.refresh_rate
+        config.mode.refresh_rate
     } else {
         #[expect(
             clippy::cast_possible_truncation,
@@ -320,9 +450,8 @@ pub struct VirtualDisplay {
     // is never removed while this display is the one left.
     display: Created,
     _stand_in: Option<Rc<Created>>,
-    width: NonZeroU32,
-    height: NonZeroU32,
-    scale: BackingScale,
+    mode: VirtualDisplayMode,
+    max_pixels: (NonZeroU32, NonZeroU32),
 }
 
 impl VirtualDisplay {
@@ -356,7 +485,7 @@ impl VirtualDisplay {
         let classes = Classes::get()?;
         // Checked before a stand-in is brought up for a display that cannot
         // be made.
-        config.pixels()?;
+        let max_pixels = config.effective_max_pixels()?;
 
         // Registered before any display exists: each is added asynchronously
         // after `applySettings:`.
@@ -382,9 +511,8 @@ impl VirtualDisplay {
         Ok(Self {
             display,
             _stand_in: stand_in,
-            width: config.width,
-            height: config.height,
-            scale: config.scale,
+            mode: config.mode(),
+            max_pixels,
         })
     }
 
@@ -397,19 +525,81 @@ impl VirtualDisplay {
     /// Width in points.
     #[must_use]
     pub const fn width(&self) -> NonZeroU32 {
-        self.width
+        self.mode.width
     }
 
     /// Height in points.
     #[must_use]
     pub const fn height(&self) -> NonZeroU32 {
-        self.height
+        self.mode.height
     }
 
     /// The backing scale.
     #[must_use]
     pub const fn scale(&self) -> BackingScale {
-        self.scale
+        self.mode.scale
+    }
+
+    /// The active [`VirtualDisplayMode`].
+    #[must_use]
+    pub const fn mode(&self) -> VirtualDisplayMode {
+        self.mode
+    }
+
+    /// The active refresh rate.
+    #[must_use]
+    pub const fn refresh_rate(&self) -> RefreshRate {
+        self.mode.refresh_rate
+    }
+
+    /// The active dynamic range.
+    #[must_use]
+    pub const fn dynamic_range(&self) -> DynamicRange {
+        self.mode.dynamic_range
+    }
+
+    /// The maximum pixel dimensions declared when the display was created.
+    #[must_use]
+    pub const fn max_pixels(&self) -> (NonZeroU32, NonZeroU32) {
+        self.max_pixels
+    }
+
+    /// The display's current frame in macOS global display coordinates (points).
+    #[must_use]
+    pub fn bounds(&self) -> Rect {
+        Rect::from_cg(CGDisplayBounds(self.display.id))
+    }
+
+    /// Applies a new display mode (`width`, `height`, `scale`, `refresh_rate`,
+    /// `dynamic_range`) in place without tearing down the virtual display.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::SizeOverflow`], [`Error::ExceedsMaxPixels`],
+    /// [`Error::Unavailable`], [`Error::SignatureMismatch`], or
+    /// [`Error::Refused`] if the settings cannot be constructed, exceed
+    /// [`max_pixels`](Self::max_pixels), or `CoreGraphics` rejects
+    /// `applySettings:`.
+    pub fn apply_mode(&mut self, mode: VirtualDisplayMode) -> Result<(), Error> {
+        let (px_w, px_h) = mode.pixels()?;
+        let (max_w, max_h) = self.max_pixels;
+        if px_w > max_w || px_h > max_h {
+            return Err(Error::ExceedsMaxPixels {
+                width: px_w.get(),
+                height: px_h.get(),
+                max_width: max_w.get(),
+                max_height: max_h.get(),
+            });
+        }
+        let classes = Classes::get()?;
+        let object = self
+            .display
+            .object
+            .as_ref()
+            .ok_or(Error::Refused("virtual display has been released"))?;
+        autoreleasepool(|_| classes.apply_settings(object, &mode))?;
+        self.mode = mode;
+        Ok(())
     }
 }
 
@@ -527,9 +717,10 @@ fn bring_up(
     product: u32,
     stand_in: Option<CGDirectDisplayID>,
 ) -> Result<Created, Error> {
-    let (pixels_wide, pixels_high) = config.pixels()?;
+    let (max_pixels_wide, max_pixels_high) = config.effective_max_pixels()?;
     let found = Arrangement::read(stand_in)?;
-    let object = autoreleasepool(|_| classes.create(config, product, pixels_wide, pixels_high))?;
+    let object =
+        autoreleasepool(|_| classes.create(config, product, max_pixels_wide, max_pixels_high))?;
     // SAFETY: `displayID` takes nothing and returns the display's id.
     let id: CGDirectDisplayID = unsafe { msg_send![&object, displayID] };
     if id == kCGNullDirectDisplay {
@@ -642,8 +833,8 @@ impl Classes {
         pixels_high: NonZeroU32,
     ) -> Result<Retained<AnyObject>, Error> {
         let millimetres = CGSize::new(
-            f64::from(config.width.get()) / POINTS_PER_INCH * MILLIMETRES_PER_INCH,
-            f64::from(config.height.get()) / POINTS_PER_INCH * MILLIMETRES_PER_INCH,
+            f64::from(config.mode.width.get()) / POINTS_PER_INCH * MILLIMETRES_PER_INCH,
+            f64::from(config.mode.height.get()) / POINTS_PER_INCH * MILLIMETRES_PER_INCH,
         );
         let name = NSString::from_str(&config.name);
         let logged_name = config.name.clone();
@@ -671,31 +862,117 @@ impl Classes {
             let display: Option<Retained<AnyObject>> =
                 msg_send![allocated, initWithDescriptor: &*descriptor];
             let display = display.ok_or(Error::Refused("initWithDescriptor: returned nil"))?;
-
-            // The mode is in points; its pixels are the points times the
-            // backing scale, the descriptor's maximum.
-            let settings: Retained<AnyObject> = msg_send![self.settings, new];
-            let hidpi = u32::from(config.scale == BackingScale::X2);
-            let _: () = msg_send![&settings, setHiDPI: hidpi];
-            let allocated: Allocated<AnyObject> = msg_send![self.mode, alloc];
-            let mode: Option<Retained<AnyObject>> = msg_send![
-                allocated,
-                initWithWidth: config.width.get(),
-                height: config.height.get(),
-                refreshRate: f64::from(config.refresh_rate.get())
-            ];
-            let mode = mode.ok_or(Error::Refused(
-                "initWithWidth:height:refreshRate: returned nil",
-            ))?;
-            let modes = NSArray::from_retained_slice(&[mode]);
-            let _: () = msg_send![&settings, setModes: &*modes];
-            let applied: bool = msg_send![&display, applySettings: &*settings];
-            if !applied {
-                return Err(Error::Refused("applySettings: returned NO"));
-            }
+            self.apply_settings(&display, &config.mode())?;
             Ok(display)
         }
     }
+
+    fn apply_settings(&self, display: &AnyObject, mode: &VirtualDisplayMode) -> Result<(), Error> {
+        if mode.dynamic_range != DynamicRange::Sdr {
+            verify_method_encoding(
+                self.mode,
+                sel!(setTransferFunction:),
+                "-[CGVirtualDisplayMode setTransferFunction:]",
+                TRANSFER_FUNCTION_ENCODING,
+            )?;
+        }
+        if mode.dynamic_range == DynamicRange::HdrReference {
+            verify_method_encoding(
+                self.settings,
+                sel!(setIsReference:),
+                "-[CGVirtualDisplaySettings setIsReference:]",
+                IS_REFERENCE_ENCODING,
+            )?;
+        }
+
+        // SAFETY: every message matches the private classes' verified selectors
+        // and argument types; every object is owned by a `Retained`.
+        unsafe {
+            let settings: Retained<AnyObject> = msg_send![self.settings, new];
+            let hidpi = u32::from(mode.scale == BackingScale::X2);
+            let _: () = msg_send![&settings, setHiDPI: hidpi];
+            if mode.dynamic_range == DynamicRange::HdrReference {
+                let _: () = msg_send![&settings, setIsReference: true];
+            }
+
+            let primary = self.make_mode(
+                mode.width,
+                mode.height,
+                mode.refresh_rate,
+                mode.dynamic_range,
+            )?;
+            let modes = if mode.scale == BackingScale::X2 && mode.dynamic_range != DynamicRange::Sdr
+            {
+                // On macOS 27 HiDPI HDR modes require both the native pixel mode
+                // and point-sized HiDPI mode in the advertised list.
+                let (px_w, px_h) = mode.pixels()?;
+                let native = self.make_mode(px_w, px_h, mode.refresh_rate, mode.dynamic_range)?;
+                NSArray::from_retained_slice(&[native, primary])
+            } else {
+                NSArray::from_retained_slice(&[primary])
+            };
+            let _: () = msg_send![&settings, setModes: &*modes];
+            let applied: bool = msg_send![display, applySettings: &*settings];
+            if !applied {
+                return Err(Error::Refused("applySettings: returned NO"));
+            }
+            Ok(())
+        }
+    }
+
+    /// Allocates one `CGVirtualDisplayMode` and configures its transfer function
+    /// for HDR when requested.
+    ///
+    /// # Safety
+    ///
+    /// Caller must have verified `setTransferFunction:` encoding when
+    /// `dynamic_range != DynamicRange::Sdr`.
+    unsafe fn make_mode(
+        &self,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        refresh_rate: RefreshRate,
+        dynamic_range: DynamicRange,
+    ) -> Result<Retained<AnyObject>, Error> {
+        let allocated: Allocated<AnyObject> = unsafe { msg_send![self.mode, alloc] };
+        let mode: Option<Retained<AnyObject>> = unsafe {
+            msg_send![
+                allocated,
+                initWithWidth: width.get(),
+                height: height.get(),
+                refreshRate: f64::from(refresh_rate.get())
+            ]
+        };
+        let mode = mode.ok_or(Error::Refused(
+            "initWithWidth:height:refreshRate: returned nil",
+        ))?;
+        if dynamic_range != DynamicRange::Sdr {
+            let _: () = unsafe { msg_send![&mode, setTransferFunction: HDR_TRANSFER_FUNCTION] };
+        }
+        Ok(mode)
+    }
+}
+
+fn verify_method_encoding(
+    cls: &'static AnyClass,
+    selector: objc2::runtime::Sel,
+    method_name: &'static str,
+    expected: &'static CStr,
+) -> Result<(), Error> {
+    let method = cls
+        .instance_method(selector)
+        .ok_or(Error::Unavailable(method_name))?;
+    // SAFETY: `method` is a live method of the class; the runtime owns the
+    // NUL-terminated encoding.
+    let encoding = unsafe { CStr::from_ptr(method_getTypeEncoding(ptr::from_ref(method))) };
+    if encoding != expected {
+        return Err(Error::SignatureMismatch {
+            method: method_name,
+            found: encoding.to_string_lossy().into_owned(),
+            expected: expected.to_str().expect("the encoding is ASCII"),
+        });
+    }
+    Ok(())
 }
 
 unsafe extern "C" {
@@ -707,19 +984,7 @@ unsafe extern "C" {
 fn extend(id: CGDirectDisplayID) -> Result<(), Error> {
     const METHOD: &str = "-[SLWindowMirroringManager extend:]";
     let manager_class = class(c"SLWindowMirroringManager")?;
-    let method = manager_class
-        .instance_method(sel!(extend:))
-        .ok_or(Error::Unavailable(METHOD))?;
-    // SAFETY: `method` is a live method of the class; the runtime owns the
-    // NUL-terminated encoding.
-    let encoding = unsafe { CStr::from_ptr(method_getTypeEncoding(ptr::from_ref(method))) };
-    if encoding != EXTEND_ENCODING {
-        return Err(Error::SignatureMismatch {
-            method: METHOD,
-            found: encoding.to_string_lossy().into_owned(),
-            expected: EXTEND_ENCODING.to_str().expect("the encoding is ASCII"),
-        });
-    }
+    verify_method_encoding(manager_class, sel!(extend:), METHOD, EXTEND_ENCODING)?;
     if manager_class
         .metaclass()
         .instance_method(sel!(shared))
@@ -873,14 +1138,29 @@ mod tests {
     #[test]
     fn the_private_display_api_has_the_expected_shape() {
         let _skylight = Framework::skylight().expect("SkyLight opens");
-        Classes::get().expect("the CGVirtualDisplay classes exist");
+        let classes = Classes::get().expect("the CGVirtualDisplay classes exist");
+        verify_method_encoding(
+            classes.mode,
+            sel!(setTransferFunction:),
+            "-[CGVirtualDisplayMode setTransferFunction:]",
+            TRANSFER_FUNCTION_ENCODING,
+        )
+        .expect("CGVirtualDisplayMode has expected setTransferFunction: encoding");
+        verify_method_encoding(
+            classes.settings,
+            sel!(setIsReference:),
+            "-[CGVirtualDisplaySettings setIsReference:]",
+            IS_REFERENCE_ENCODING,
+        )
+        .expect("CGVirtualDisplaySettings has expected setIsReference: encoding");
         let manager = class(c"SLWindowMirroringManager").expect("the mirroring manager exists");
-        let method = manager
-            .instance_method(sel!(extend:))
-            .expect("the manager has extend:");
-        // SAFETY: as in `extend`.
-        let encoding = unsafe { CStr::from_ptr(method_getTypeEncoding(ptr::from_ref(method))) };
-        assert_eq!(encoding, EXTEND_ENCODING);
+        verify_method_encoding(
+            manager,
+            sel!(extend:),
+            "-[SLWindowMirroringManager extend:]",
+            EXTEND_ENCODING,
+        )
+        .expect("SLWindowMirroringManager has expected extend: encoding");
     }
 
     fn config(width: u32, height: u32) -> VirtualDisplayConfig {
@@ -917,12 +1197,43 @@ mod tests {
         let bounds = objc2_core_graphics::CGDisplayBounds(main);
         assert_eq!(
             (
-                f64::from(stand_in.width.get()),
-                f64::from(stand_in.height.get())
+                f64::from(stand_in.mode().width().get()),
+                f64::from(stand_in.mode().height().get())
             ),
             (bounds.size.width, bounds.size.height)
         );
         assert_eq!(stand_in.serial, STAND_IN_SERIAL);
+    }
+
+    #[test]
+    fn mode_builder_and_effective_max_pixels() {
+        let mode = VirtualDisplayMode::new(
+            NonZeroU32::new(1376).expect("non-zero"),
+            NonZeroU32::new(1032).expect("non-zero"),
+        )
+        .scale(BackingScale::X2)
+        .refresh_rate(RefreshRate::new(120.0).expect("valid rate"))
+        .dynamic_range(DynamicRange::HdrReference);
+        assert_eq!(mode.width().get(), 1376);
+        assert_eq!(mode.height().get(), 1032);
+        assert_eq!(mode.scale_factor(), BackingScale::X2);
+        assert_eq!(mode.rate().get(), 120.0);
+        assert_eq!(mode.range(), DynamicRange::HdrReference);
+
+        let square = NonZeroU32::new(2752).expect("non-zero");
+        let cfg = config(1376, 1032)
+            .dynamic_range(DynamicRange::Hdr)
+            .max_pixels(square, square);
+        assert_eq!(cfg.mode().range(), DynamicRange::Hdr);
+        assert_eq!(cfg.effective_max_pixels().expect("fits"), (square, square));
+
+        let too_small = NonZeroU32::new(640).expect("non-zero");
+        let clamped = config(1376, 1032)
+            .max_pixels(too_small, too_small)
+            .effective_max_pixels()
+            .expect("fits");
+        assert_eq!(clamped.0.get(), 2752);
+        assert_eq!(clamped.1.get(), 2064);
     }
 
     #[test]

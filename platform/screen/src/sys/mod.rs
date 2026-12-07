@@ -261,6 +261,14 @@ mod unsupported_display {
         pub async fn pause(&self) -> Result<(), Error> {
             match self.0 {}
         }
+
+        #[expect(
+            clippy::unused_async,
+            reason = "the facade is async; macOS awaits ScreenCaptureKit here"
+        )]
+        pub async fn update_config(&self, _config: DisplayStreamConfig) -> Result<(), Error> {
+            match self.0 {}
+        }
     }
 
     #[derive(Debug)]

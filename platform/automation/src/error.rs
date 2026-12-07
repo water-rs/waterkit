@@ -37,6 +37,19 @@ pub enum Error {
         /// Backing scale factor.
         scale: u32,
     },
+    /// A mode applied to an existing virtual display exceeds the maximum pixel
+    /// dimensions declared when the display was created.
+    #[error("{width}x{height} pixels exceeds virtual display maximum {max_width}x{max_height}")]
+    ExceedsMaxPixels {
+        /// Requested width in pixels.
+        width: u32,
+        /// Requested height in pixels.
+        height: u32,
+        /// Maximum width in pixels declared at creation.
+        max_width: u32,
+        /// Maximum height in pixels declared at creation.
+        max_height: u32,
+    },
     /// `CoreGraphics` refused to create the virtual display; the value names
     /// the call that refused.
     #[error("CoreGraphics refused the virtual display: {0}")]

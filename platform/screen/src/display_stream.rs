@@ -29,14 +29,31 @@ pub enum PixelFormat {
     Ycbcr420Video,
     /// Bi-planar 4:2:0 `Y'CbCr` in full range (`420f`).
     Ycbcr420Full,
+    /// 10-bit bi-planar 4:2:0 `Y'CbCr` in video range (`x420` / P010).
+    Ycbcr420TenBitVideo,
+    /// 10-bit bi-planar 4:2:0 `Y'CbCr` in full range (`xf20` / P010 full range).
+    Ycbcr420TenBitFull,
+}
+
+/// Dynamic range captured by a [`DisplayStream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum CaptureDynamicRange {
+    /// Standard dynamic range.
+    #[default]
+    Sdr,
+    /// High dynamic range in the captured display's local color space.
+    HdrLocalDisplay,
+    /// High dynamic range in the canonical PQ color space (`ITU-R BT.2100 PQ`).
+    HdrCanonicalDisplay,
 }
 
 /// The frame rate a [`DisplayStreamConfig`] starts with.
 const DEFAULT_FRAME_RATE: NonZeroU32 = NonZeroU32::new(60).expect("60 is non-zero");
 
-/// What a [`DisplayStream`] captures: output size, frame rate and pixel
-/// format.
-#[derive(Debug, Clone)]
+/// What a [`DisplayStream`] captures: output size, frame rate, pixel format,
+/// dynamic range, and cursor visibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     not(target_os = "macos"),
     expect(dead_code, reason = "only the macOS backend captures")
@@ -46,11 +63,14 @@ pub struct DisplayStreamConfig {
     pub(crate) height: NonZeroU32,
     pub(crate) frame_rate: NonZeroU32,
     pub(crate) pixel_format: PixelFormat,
+    pub(crate) dynamic_range: CaptureDynamicRange,
+    pub(crate) shows_cursor: bool,
 }
 
 impl DisplayStreamConfig {
     /// Frames of `width`x`height` pixels, scaled from the display's content,
-    /// at up to 60 per second in [`PixelFormat::Bgra8`].
+    /// at up to 60 per second in [`PixelFormat::Bgra8`], SDR, with the system
+    /// cursor composited into frames.
     #[must_use]
     pub const fn new(width: NonZeroU32, height: NonZeroU32) -> Self {
         Self {
@@ -58,6 +78,8 @@ impl DisplayStreamConfig {
             height,
             frame_rate: DEFAULT_FRAME_RATE,
             pixel_format: PixelFormat::Bgra8,
+            dynamic_range: CaptureDynamicRange::Sdr,
+            shows_cursor: true,
         }
     }
 
@@ -73,6 +95,21 @@ impl DisplayStreamConfig {
     #[must_use]
     pub const fn pixel_format(mut self, format: PixelFormat) -> Self {
         self.pixel_format = format;
+        self
+    }
+
+    /// The dynamic range captured from the display (SDR by default).
+    #[must_use]
+    pub const fn dynamic_range(mut self, dynamic_range: CaptureDynamicRange) -> Self {
+        self.dynamic_range = dynamic_range;
+        self
+    }
+
+    /// Whether the system cursor is composited into captured frames (`true` by
+    /// default). Set to `false` when rendering the cursor separately.
+    #[must_use]
+    pub const fn shows_cursor(mut self, shows_cursor: bool) -> Self {
+        self.shows_cursor = shows_cursor;
         self
     }
 }
@@ -188,5 +225,16 @@ impl DisplayStream {
     /// Returns [`Error::Platform`] when capture cannot stop.
     pub async fn pause(&mut self) -> Result<(), Error> {
         self.inner.pause().await
+    }
+
+    /// Updates the stream's capture configuration in place without recreating
+    /// the stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Platform`] when the platform rejects the new
+    /// configuration.
+    pub async fn update_config(&mut self, config: DisplayStreamConfig) -> Result<(), Error> {
+        self.inner.update_config(config).await
     }
 }

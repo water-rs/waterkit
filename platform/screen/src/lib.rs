@@ -58,7 +58,9 @@ mod stream;
 mod sys;
 
 #[cfg(feature = "display-stream")]
-pub use display_stream::{DisplayStream, DisplayStreamConfig, PixelBuffer, PixelFormat};
+pub use display_stream::{
+    CaptureDynamicRange, DisplayStream, DisplayStreamConfig, PixelBuffer, PixelFormat,
+};
 #[cfg(feature = "gpu")]
 pub use frame::ScreenFrame;
 #[cfg(feature = "screenshot")]

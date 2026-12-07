@@ -16,7 +16,6 @@ workspace = true
 [dependencies]
 thiserror.workspace = true
 futures.workspace = true
-futures-timer.workspace = true
 tracing.workspace = true
 waterkit-core.workspace = true
 executor-core.workspace = true
@@ -25,6 +24,10 @@ executor-core.workspace = true
 # statistics directly.
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 sysinfo.workspace = true
+
+# CPU sampling interval timer in `load` on Apple, Windows and Linux.
+[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "ios"))'.dependencies]
+futures-timer.workspace = true
 
 # Windows connectivity: the Network List Manager reports internet
 # connectivity, and the IP Helper adapter table names the transport.

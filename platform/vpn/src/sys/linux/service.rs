@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, watch};
 use super::platform::LinuxPlatform;
 use crate::control::{Event, Request};
 use crate::host::{Counters, HostEvent, Report};
+use crate::profile::ProfileOptions;
 use crate::{Disconnect, TunnelError, VpnStatus};
 
 /// The service name the crate declares in
@@ -48,7 +49,7 @@ pub trait Shape: Send + 'static {
 
 /// What the supervisor is asked to do.
 enum Command {
-    Connect(serde_json::Value, Option<Vec<u8>>),
+    Connect(serde_json::Value, Option<Vec<u8>>, ProfileOptions),
     Disconnect,
 }
 
@@ -125,7 +126,7 @@ async fn supervise<S: Shape>(
             let _ = stop.send(HostEvent::Stop(Disconnect::User));
             let _ = task.await;
         }
-        let Command::Connect(config, secret) = command else {
+        let Command::Connect(config, secret, options) = command else {
             continue;
         };
         let config: S::Config = match serde_json::from_value(config) {
@@ -142,7 +143,7 @@ async fn supervise<S: Shape>(
             status: status.clone(),
             counters: Arc::clone(&counters),
         };
-        let task = tokio::spawn(run_one::<S>(config, secret, events_rx, report));
+        let task = tokio::spawn(run_one::<S>(config, secret, options, events_rx, report));
         running = Some((events, task));
     }
 }
@@ -150,6 +151,7 @@ async fn supervise<S: Shape>(
 async fn run_one<S: Shape>(
     config: S::Config,
     secret: Option<Vec<u8>>,
+    options: ProfileOptions,
     stop: mpsc::UnboundedReceiver<HostEvent>,
     report: Report,
 ) {
@@ -164,7 +166,8 @@ async fn run_one<S: Shape>(
         }
         None => return finish(&report, Disconnect::System),
     };
-    let mut platform = match LinuxPlatform::new(path, secret).await {
+    let (path_tx, path) = watch::channel(path);
+    let mut platform = match LinuxPlatform::new(path, secret, options).await {
         Ok(platform) => platform,
         Err(error) => return finish(&report, Disconnect::Failed(error)),
     };
@@ -172,8 +175,18 @@ async fn run_one<S: Shape>(
         let mut stop = stop;
         move |cx| stop.poll_recv(cx)
     });
-    let paths =
-        changes.filter_map(|change| async move { change.ok().map(|_| HostEvent::PathChanged) });
+    let paths = changes.filter_map(move |change| {
+        std::future::ready(match change {
+            Ok(path) => {
+                path_tx.send_replace(path);
+                Some(HostEvent::PathChanged)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "reading the network path failed");
+                None
+            }
+        })
+    });
     let mut events = Box::pin(futures::stream::select(stop, paths));
     let reason = S::run(&config, &mut platform, &mut events, &report).await;
     platform.teardown().await;
@@ -235,7 +248,7 @@ async fn client(
                         match super::polkit::authorized(&bus, &action, pid, credentials.uid()).await {
                             Ok(true) => {
                                 let command = match request {
-                                    Request::Connect { config, secret, .. } => Command::Connect(config, secret),
+                                    Request::Connect { config, secret, options } => Command::Connect(config, secret, options),
                                     Request::Disconnect | Request::Traffic => Command::Disconnect,
                                 };
                                 let _ = commands.send(command);

@@ -12,6 +12,7 @@ use rtnetlink::{Handle, LinkUnspec, RouteMessageBuilder};
 
 use super::{Protector, TUNNEL_BYPASS_MARK};
 use crate::host::{Device, Platform};
+use crate::profile::ProfileOptions;
 use crate::{Network, TunnelError, TunnelSettings};
 
 /// The routing table the tunnel's routes live in. The value only has to be
@@ -47,9 +48,11 @@ pub(crate) struct LinuxPlatform {
     netlink: Handle,
     resolved: super::dns::Resolved,
     device: Option<(TunDevice, u32)>,
-    path: waterkit_system::ConnectivityInfo,
+    path: tokio::sync::watch::Receiver<waterkit_system::ConnectivityInfo>,
     secret: Option<Vec<u8>>,
+    options: ProfileOptions,
     rules: bool,
+    blocking: bool,
 }
 
 fn platform_error(context: &str, error: impl std::fmt::Display) -> TunnelError {
@@ -58,8 +61,9 @@ fn platform_error(context: &str, error: impl std::fmt::Display) -> TunnelError {
 
 impl LinuxPlatform {
     pub(crate) async fn new(
-        path: waterkit_system::ConnectivityInfo,
+        path: tokio::sync::watch::Receiver<waterkit_system::ConnectivityInfo>,
         secret: Option<Vec<u8>>,
+        options: ProfileOptions,
     ) -> Result<Self, TunnelError> {
         let (connection, netlink, _) =
             rtnetlink::new_connection().map_err(|error| platform_error("netlink", error))?;
@@ -70,22 +74,21 @@ impl LinuxPlatform {
             device: None,
             path,
             secret,
+            options,
             rules: false,
+            blocking: false,
         })
-    }
-
-    pub(crate) fn set_path(&mut self, path: waterkit_system::ConnectivityInfo) {
-        self.path = path;
-    }
-
-    /// The device's interface index, once created.
-    pub(crate) fn device_index(&self) -> Option<u32> {
-        self.device.as_ref().map(|(_, index)| *index)
     }
 
     /// Undoes what the host set up: the routing rules, the tunnel's routes
     /// and the device's DNS; dropping the device removes it.
     pub(crate) async fn teardown(&mut self) {
+        if self.blocking {
+            if let Err(error) = super::firewall::unblock() {
+                tracing::error!(%error, "removing the kill switch failed");
+            }
+            self.blocking = false;
+        }
         if self.rules {
             if let Err(error) = self.delete_rules().await {
                 tracing::error!(%error, "removing the tunnel's routing rules failed");
@@ -336,6 +339,14 @@ impl Platform for LinuxPlatform {
             None => {
                 let created = self.create_device().await?;
                 self.device = Some(created.clone());
+                if self.options.block_outside_tunnel {
+                    let name =
+                        created.0.device.name().map_err(|error| {
+                            platform_error("reading the TUN device name", error)
+                        })?;
+                    super::firewall::block(&name, self.options.allow_lan)?;
+                    self.blocking = true;
+                }
                 created
             }
         };
@@ -344,6 +355,10 @@ impl Platform for LinuxPlatform {
     }
 
     fn network(&self) -> Network {
-        Network::new(Protector::new(), self.path.clone(), self.secret.clone())
+        Network::new(
+            Protector::new(),
+            self.path.borrow().clone(),
+            self.secret.clone(),
+        )
     }
 }

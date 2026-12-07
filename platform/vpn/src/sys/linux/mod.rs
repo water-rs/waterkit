@@ -1,6 +1,7 @@
 //! Linux: a systemd service holding `CAP_NET_ADMIN` runs the tunnel.
 
 mod dns;
+mod firewall;
 mod platform;
 mod polkit;
 pub mod service;

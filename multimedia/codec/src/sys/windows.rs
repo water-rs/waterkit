@@ -1,7 +1,8 @@
 //! Windows Media Foundation hardware encoding and decoding.
 
 use crate::{
-    CodecError, DecodePacket, DecodedPixelLayout,
+    CodecError, DEFAULT_FRAME_RATE, DecodePacket, DecodedPixelLayout, DecoderConfig,
+    EncodeFrameOptions, EncodedPacket, EncoderConfig, InputPixelFormat,
     bitstream::{NalStreamConverter, build_h264_avcc_from_annex_b, build_h265_hvcc_from_annex_b},
     config::decoded_pixel_layout,
 };
@@ -19,8 +20,9 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER,
     MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
     MF_MT_YUV_MATRIX, MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFNominalRange, MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_NOSOCKET, MFShutdown,
-    MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+    MFNominalRange, MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_NOSOCKET,
+    MFSampleExtension_CleanPoint, MFSampleExtension_DecodeTimestamp, MFShutdown, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO, MFTEnumEx,
@@ -155,18 +157,28 @@ impl fmt::Debug for WindowsDecoder {
 }
 
 impl WindowsDecoder {
-    /// Create a new Windows hardware decoder.
-    pub fn new(
-        codec_type: CodecType,
-        config: Option<&[u8]>,
-        width: u32,
-        height: u32,
-    ) -> Result<Self, CodecError> {
+    /// Create a new Windows hardware decoder from [`DecoderConfig`].
+    pub fn open(config: &DecoderConfig<'_>) -> Result<Self, CodecError> {
+        let codec_type = match config.codec {
+            crate::CodecType::H264 => CodecType::H264,
+            crate::CodecType::H265 => CodecType::H265,
+            crate::CodecType::Av1 => {
+                return Err(CodecError::Unsupported(
+                    "AV1 is not handled by Windows Media Foundation decoder".into(),
+                ));
+            }
+        };
         let media_foundation = MediaFoundationSession::new()?;
 
         unsafe {
-            let input_bitstream = NalStreamConverter::new(codec_type == CodecType::H265, config)?;
-            let input_type = create_video_type(codec_type.subtype(), width, height)?;
+            let input_bitstream =
+                NalStreamConverter::new(codec_type == CodecType::H265, config.codec_config)?;
+            let input_type = create_video_type(
+                codec_type.subtype(),
+                config.width,
+                config.height,
+                DEFAULT_FRAME_RATE,
+            )?;
             if !input_bitstream.parameter_sets().is_empty() {
                 input_type
                     .SetBlob(
@@ -179,12 +191,18 @@ impl WindowsDecoder {
                         ))
                     })?;
             }
-            let output_layout = decoded_pixel_layout(codec_type == CodecType::H265, config)?;
+            let output_layout =
+                decoded_pixel_layout(codec_type == CodecType::H265, config.codec_config)?;
             let output_subtype = match output_layout {
                 DecodedPixelLayout::Nv12 => MFVideoFormat_NV12,
                 DecodedPixelLayout::P010 => MFVideoFormat_P010,
             };
-            let output_type = create_video_type(output_subtype, width, height)?;
+            let output_type = create_video_type(
+                output_subtype,
+                config.width,
+                config.height,
+                DEFAULT_FRAME_RATE,
+            )?;
 
             let transform = activate_hardware_transform(
                 MFT_CATEGORY_VIDEO_DECODER,
@@ -215,8 +233,8 @@ impl WindowsDecoder {
             Ok(Self {
                 transform,
                 codec_type,
-                width,
-                height,
+                width: config.width,
+                height: config.height,
                 output_stream_info,
                 output_layout,
                 input_bitstream,
@@ -406,10 +424,12 @@ pub struct WindowsEncoder {
     codec_type: CodecType,
     width: u32,
     height: u32,
-    frame_count: i64,
+    frame_count: u64,
+    frame_rate: u32,
     output_stream_info: MFT_OUTPUT_STREAM_INFO,
     codec_config: Option<Vec<u8>>,
     pixel_layout: DecodedPixelLayout,
+    submitted_times: BTreeMap<i64, Duration>,
     _media_foundation: MediaFoundationSession,
 }
 
@@ -425,38 +445,38 @@ impl fmt::Debug for WindowsEncoder {
 }
 
 impl WindowsEncoder {
-    /// Create a new Windows hardware encoder for 8-bit NV12 input.
-    pub fn new(
-        codec_type: CodecType,
-        width: u32,
-        height: u32,
-        color: VideoColorInfo,
-    ) -> Result<Self, CodecError> {
-        Self::with_layout(codec_type, width, height, color, DecodedPixelLayout::Nv12)
-    }
-
-    /// Create a new Windows hardware encoder for 10-bit P010 HEVC input.
-    pub fn new_p010(
-        codec_type: CodecType,
-        width: u32,
-        height: u32,
-        color: VideoColorInfo,
-    ) -> Result<Self, CodecError> {
-        if codec_type != CodecType::H265 {
+    /// Create a new Windows hardware encoder from [`EncoderConfig`].
+    pub fn open(config: &EncoderConfig) -> Result<Self, CodecError> {
+        if config.enable_ltr {
             return Err(CodecError::Unsupported(
-                "10-bit P010 hardware encoding requires H.265 (HEVC Main10)".into(),
+                "long-term reference frames are not supported on Windows Media Foundation".into(),
             ));
         }
-        Self::with_layout(codec_type, width, height, color, DecodedPixelLayout::P010)
-    }
+        let codec_type = match config.codec {
+            crate::CodecType::H264 => CodecType::H264,
+            crate::CodecType::H265 => CodecType::H265,
+            crate::CodecType::Av1 => {
+                return Err(CodecError::Unsupported(
+                    "AV1 is not handled by Windows Media Foundation encoder".into(),
+                ));
+            }
+        };
+        let pixel_layout = match config.pixel_format {
+            InputPixelFormat::Nv12 => DecodedPixelLayout::Nv12,
+            InputPixelFormat::P010 => {
+                if codec_type != CodecType::H265 {
+                    return Err(CodecError::Unsupported(
+                        "10-bit P010 hardware encoding requires H.265 (HEVC Main10)".into(),
+                    ));
+                }
+                DecodedPixelLayout::P010
+            }
+        };
+        let bitrate = u32::try_from(config.bitrate.unwrap_or(4_000_000)).map_err(|_| {
+            CodecError::InitializationFailed("Media Foundation bitrate exceeds u32".into())
+        })?;
+        let frame_rate = config.frame_rate.unwrap_or(DEFAULT_FRAME_RATE);
 
-    fn with_layout(
-        codec_type: CodecType,
-        width: u32,
-        height: u32,
-        color: VideoColorInfo,
-        pixel_layout: DecodedPixelLayout,
-    ) -> Result<Self, CodecError> {
         let media_foundation = MediaFoundationSession::new()?;
         let input_subtype = match pixel_layout {
             DecodedPixelLayout::Nv12 => MFVideoFormat_NV12,
@@ -471,16 +491,22 @@ impl WindowsEncoder {
                 "encoder",
             )?;
 
-            let output_type = create_video_type(codec_type.subtype(), width, height)?;
-            set_color_metadata(&output_type, color)?;
-            output_type.SetUINT32(&MF_MT_AVG_BITRATE, 4_000_000).ok();
+            let output_type = create_video_type(
+                codec_type.subtype(),
+                config.width,
+                config.height,
+                frame_rate,
+            )?;
+            set_color_metadata(&output_type, config.color)?;
+            output_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate).ok();
 
             transform.SetOutputType(0, &output_type, 0).map_err(|e| {
                 CodecError::InitializationFailed(format!("SetOutputType failed: {e}"))
             })?;
 
-            let input_type = create_video_type(input_subtype, width, height)?;
-            set_color_metadata(&input_type, color)?;
+            let input_type =
+                create_video_type(input_subtype, config.width, config.height, frame_rate)?;
+            set_color_metadata(&input_type, config.color)?;
             transform.SetInputType(0, &input_type, 0).map_err(|e| {
                 CodecError::InitializationFailed(format!("SetInputType failed: {e}"))
             })?;
@@ -505,32 +531,51 @@ impl WindowsEncoder {
             Ok(Self {
                 transform,
                 codec_type,
-                width,
-                height,
+                width: config.width,
+                height: config.height,
                 frame_count: 0,
+                frame_rate,
                 output_stream_info,
                 codec_config,
                 pixel_layout,
+                submitted_times: BTreeMap::new(),
                 _media_foundation: media_foundation,
             })
         }
     }
 
+    /// Dynamic bitrate updates are not yet supported on Media Foundation.
+    #[allow(clippy::unused_self)]
+    pub fn set_bitrate(&self, _bits_per_second: u64) -> Result<(), CodecError> {
+        Err(CodecError::Unsupported(
+            "dynamic bitrate change is not yet supported on Windows Media Foundation".into(),
+        ))
+    }
+
     /// Encode NV12 data to compressed video.
-    pub fn encode_nv12(&mut self, nv12: &[u8]) -> Result<Vec<u8>, CodecError> {
-        self.encode_biplanar(nv12, DecodedPixelLayout::Nv12)
+    pub fn encode_nv12(
+        &mut self,
+        nv12: &[u8],
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
+        self.encode_biplanar(nv12, DecodedPixelLayout::Nv12, opts)
     }
 
     /// Encode 10-bit P010 data to compressed video.
-    pub fn encode_p010(&mut self, p010: &[u8]) -> Result<Vec<u8>, CodecError> {
-        self.encode_biplanar(p010, DecodedPixelLayout::P010)
+    pub fn encode_p010(
+        &mut self,
+        p010: &[u8],
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
+        self.encode_biplanar(p010, DecodedPixelLayout::P010, opts)
     }
 
     fn encode_biplanar(
         &mut self,
         data: &[u8],
         expected_layout: DecodedPixelLayout,
-    ) -> Result<Vec<u8>, CodecError> {
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
         if self.pixel_layout != expected_layout {
             return Err(CodecError::EncodingFailed(format!(
                 "encoder expects {:?} frames, got {:?}",
@@ -550,27 +595,36 @@ impl WindowsEncoder {
             )));
         }
 
+        let pts = opts
+            .pts
+            .unwrap_or_else(|| crate::default_frame_pts(self.frame_count, self.frame_rate));
+        let duration = opts
+            .duration
+            .unwrap_or_else(|| crate::default_frame_duration(self.frame_rate));
+        self.frame_count += 1;
+
+        let time_100ns = i64::try_from(pts.as_nanos() / 100)
+            .map_err(|_| CodecError::EncodingFailed("presentation timestamp exceeds i64".into()))?;
+        let duration_100ns = i64::try_from(duration.as_nanos() / 100)
+            .map_err(|_| CodecError::EncodingFailed("frame duration exceeds i64".into()))?;
+
         unsafe {
             let input_sample = create_sample(data)?;
-            let time_100ns = self.frame_count * 333_333;
-            self.frame_count += 1;
             input_sample.SetSampleTime(time_100ns).ok();
-            input_sample.SetSampleDuration(333_333).ok();
+            input_sample.SetSampleDuration(duration_100ns).ok();
+            self.submitted_times.insert(time_100ns, pts);
 
             self.transform
                 .ProcessInput(0, &input_sample, 0)
                 .map_err(|e| CodecError::EncodingFailed(format!("ProcessInput: {e}")))?;
 
-            let mut encoded_data = Vec::new();
-            for packet in self.pump_output_samples()? {
-                encoded_data.extend_from_slice(&packet);
-            }
+            let packets = self.pump_output_samples()?;
 
             if self.codec_config.is_none() {
                 self.codec_config = codec_config_from_media_type(&self.transform, self.codec_type);
             }
 
-            Ok(encoded_data)
+            Ok(packets)
         }
     }
 
@@ -580,7 +634,7 @@ impl WindowsEncoder {
     /// Media Foundation encoders emit with several frames of delay, so the
     /// tail of a recording only ever arrives here; each entry is one access
     /// unit and becomes one container sample.
-    pub fn drain(&mut self) -> Result<Vec<Vec<u8>>, CodecError> {
+    pub fn drain(&mut self) -> Result<Vec<EncodedPacket>, CodecError> {
         unsafe {
             self.transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)
@@ -591,6 +645,7 @@ impl WindowsEncoder {
         }
 
         let packets = self.pump_output_samples()?;
+        self.submitted_times.clear();
         if self.codec_config.is_none() {
             self.codec_config = codec_config_from_media_type(&self.transform, self.codec_type);
         }
@@ -598,9 +653,8 @@ impl WindowsEncoder {
     }
 
     /// Pump every output sample the transform can currently produce,
-    /// returning each sample's bytes as a separate entry (one access unit per
-    /// element). Returns when the transform asks for more input.
-    fn pump_output_samples(&mut self) -> Result<Vec<Vec<u8>>, CodecError> {
+    /// returning each sample as its own [`EncodedPacket`].
+    fn pump_output_samples(&mut self) -> Result<Vec<EncodedPacket>, CodecError> {
         let mut packets = Vec::new();
         unsafe {
             loop {
@@ -632,7 +686,35 @@ impl WindowsEncoder {
                         if let Some(sample) = output_sample.as_ref()
                             && let Ok(data) = extract_sample_data(sample)
                         {
-                            packets.push(data);
+                            let is_keyframe =
+                                sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+                            let sample_time = sample.GetSampleTime().unwrap_or(0);
+                            let pts =
+                                self.submitted_times
+                                    .remove(&sample_time)
+                                    .unwrap_or_else(|| {
+                                        Duration::from_nanos(
+                                            u64::try_from(sample_time)
+                                                .unwrap_or(0)
+                                                .saturating_mul(100),
+                                        )
+                                    });
+                            let dts = sample
+                                .GetUINT64(&MFSampleExtension_DecodeTimestamp)
+                                .ok()
+                                .map_or(pts, |raw| {
+                                    Duration::from_nanos(
+                                        u64::try_from(raw.cast_signed())
+                                            .unwrap_or(0)
+                                            .saturating_mul(100),
+                                    )
+                                });
+                            packets.push(EncodedPacket {
+                                data,
+                                is_keyframe,
+                                pts,
+                                dts,
+                            });
                         }
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
@@ -654,7 +736,12 @@ impl WindowsEncoder {
 
 // Helper functions
 
-fn create_video_type(subtype: GUID, width: u32, height: u32) -> Result<IMFMediaType, CodecError> {
+fn create_video_type(
+    subtype: GUID,
+    width: u32,
+    height: u32,
+    frame_rate: u32,
+) -> Result<IMFMediaType, CodecError> {
     unsafe {
         let media_type: IMFMediaType = MFCreateMediaType()
             .map_err(|e| CodecError::InitializationFailed(format!("MFCreateMediaType: {e}")))?;
@@ -672,9 +759,9 @@ fn create_video_type(subtype: GUID, width: u32, height: u32) -> Result<IMFMediaT
             .SetUINT64(&MF_MT_FRAME_SIZE, frame_size)
             .map_err(|e| CodecError::InitializationFailed(format!("SetUINT64 frame_size: {e}")))?;
 
-        let frame_rate = (30u64 << 32) | 1u64;
+        let frame_rate_ratio = (u64::from(frame_rate.max(1)) << 32) | 1u64;
         media_type
-            .SetUINT64(&MF_MT_FRAME_RATE, frame_rate)
+            .SetUINT64(&MF_MT_FRAME_RATE, frame_rate_ratio)
             .map_err(|e| CodecError::InitializationFailed(format!("SetUINT64 frame_rate: {e}")))?;
 
         media_type
@@ -1067,49 +1154,14 @@ fn extract_sample_data(sample: &IMFSample) -> Result<Vec<u8>, CodecError> {
     }
 }
 
-/// Open a hardware decoder for a crate-level codec type.
-pub fn open_decoder(
-    codec: crate::CodecType,
-    config: Option<&[u8]>,
-    width: u32,
-    height: u32,
-) -> Result<crate::DecoderInner, CodecError> {
-    let codec = match codec {
-        crate::CodecType::H264 => CodecType::H264,
-        crate::CodecType::H265 => CodecType::H265,
-        crate::CodecType::Av1 => unreachable!(),
-    };
-    WindowsDecoder::new(codec, config, width, height).map(crate::DecoderInner::Windows)
+/// Open a hardware decoder for a crate-level [`DecoderConfig`].
+pub fn open_decoder(config: &DecoderConfig<'_>) -> Result<crate::DecoderInner, CodecError> {
+    WindowsDecoder::open(config).map(crate::DecoderInner::Windows)
 }
 
-/// Open a hardware encoder for a crate-level codec type.
-pub fn open_encoder(
-    codec: crate::CodecType,
-    width: u32,
-    height: u32,
-    color: VideoColorInfo,
-) -> Result<crate::EncoderInner, CodecError> {
-    let codec = match codec {
-        crate::CodecType::H264 => CodecType::H264,
-        crate::CodecType::H265 => CodecType::H265,
-        crate::CodecType::Av1 => unreachable!(),
-    };
-    WindowsEncoder::new(codec, width, height, color).map(crate::EncoderInner::Windows)
-}
-
-/// Open a 10-bit P010 hardware encoder for a crate-level codec type.
-pub fn open_p010_encoder(
-    codec: crate::CodecType,
-    width: u32,
-    height: u32,
-    color: VideoColorInfo,
-) -> Result<crate::EncoderInner, CodecError> {
-    let codec = match codec {
-        crate::CodecType::H264 => CodecType::H264,
-        crate::CodecType::H265 => CodecType::H265,
-        crate::CodecType::Av1 => unreachable!(),
-    };
-    WindowsEncoder::new_p010(codec, width, height, color).map(crate::EncoderInner::Windows)
+/// Open a hardware encoder for a crate-level [`EncoderConfig`].
+pub fn open_encoder(config: &EncoderConfig) -> Result<crate::EncoderInner, CodecError> {
+    WindowsEncoder::open(config).map(crate::EncoderInner::Windows)
 }
 
 #[cfg(test)]

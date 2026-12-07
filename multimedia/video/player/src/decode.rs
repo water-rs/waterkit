@@ -11,7 +11,7 @@ use num_traits::ToPrimitive;
 use waterkit_audio::{
     AacDecoderConfig, AacPacketDecoder, DecodedAudioFrame, EncodedAudioPacket, PacketAudioDecoder,
 };
-use waterkit_codec::{CodecType, DecodePacket, DecodedFrame, Decoder};
+use waterkit_codec::{CodecType, DecodePacket, DecodedFrame, Decoder, DecoderConfig};
 use waterkit_video_container::{
     Codec as ContainerCodec, EncodedSample, TrackId, TrackInfo, TrackKind, VideoCodec, VideoReader,
     probe_mp4_color_info,
@@ -524,11 +524,9 @@ fn create_track_decoder(track: &TrackInfo) -> Result<(CodecType, Decoder, VideoC
             )));
         }
     };
-    let decoder = Decoder::new(
-        codec_type,
-        Some(track.decoder_configuration()),
-        dimensions.width.get(),
-        dimensions.height.get(),
+    let decoder = Decoder::open(
+        DecoderConfig::new(codec_type, dimensions.width.get(), dimensions.height.get())
+            .codec_config(track.decoder_configuration()),
     )
     .map_err(|error| Error::Codec(error.to_string()))?;
     Ok((
@@ -600,8 +598,12 @@ impl VideoPlayer {
                 )));
             }
         };
-        let decoder = Decoder::new(codec_type, codec_config.as_deref(), width, height)
-            .map_err(|error| Error::Codec(error.to_string()))?;
+        let mut decoder_config = DecoderConfig::new(codec_type, width, height);
+        if let Some(bytes) = codec_config.as_deref() {
+            decoder_config = decoder_config.codec_config(bytes);
+        }
+        let decoder =
+            Decoder::open(decoder_config).map_err(|error| Error::Codec(error.to_string()))?;
         let timescale = reader.timescale();
         let total_samples = reader.sample_count();
         let sample_capacity = usize::try_from(total_samples).map_err(|_| {
@@ -810,13 +812,12 @@ impl VideoPlayer {
     }
 
     fn rebuild_decoder(&mut self) -> Result<(), Error> {
-        self.decoder = Decoder::new(
-            self.codec_type,
-            self.codec_config.as_deref(),
-            self.width,
-            self.height,
-        )
-        .map_err(|error| Error::Codec(error.to_string()))?;
+        let mut decoder_config = DecoderConfig::new(self.codec_type, self.width, self.height);
+        if let Some(bytes) = self.codec_config.as_deref() {
+            decoder_config = decoder_config.codec_config(bytes);
+        }
+        self.decoder =
+            Decoder::open(decoder_config).map_err(|error| Error::Codec(error.to_string()))?;
         Ok(())
     }
 

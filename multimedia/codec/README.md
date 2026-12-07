@@ -45,10 +45,11 @@ at all; decoded planes come out through `DecodedFrame::copy_to_buffer` and
 
 *Specific usage examples are advanced. Typically, use `waterkit-video` for playback.*
 
-```rust
-// Example: Concept of creating a decoder
-use waterkit_codec::{VideoDecoder, CodecType};
+```rust,ignore
+use waterkit_codec::{CodecType, Decoder, DecoderConfig};
 
-let decoder = VideoDecoder::new(CodecType::H264).unwrap();
+let decoder = Decoder::open(
+    DecoderConfig::new(CodecType::H264, 1920, 1080).codec_config(avcc_bytes),
+)?;
 // decoder.decode(packet)...
 ```

@@ -6,7 +6,7 @@
 mod common;
 
 use std::time::Instant;
-use waterkit_codec::{CodecType, Encoder, EncoderProfile};
+use waterkit_codec::{CodecType, EncodeFrameOptions, Encoder, EncoderConfig, LatencyMode};
 
 fn create_test_nv12(width: u32, height: u32) -> Vec<u8> {
     // Create a dummy NV12 frame for testing
@@ -46,9 +46,7 @@ fn benchmark_encoder(
 
     // Warmup
     for _ in 0..5 {
-        for result in encoder.encode_nv12(nv12_data) {
-            let _ = result;
-        }
+        let _ = encoder.encode_nv12(nv12_data, EncodeFrameOptions::default());
     }
 
     // Timed run
@@ -57,15 +55,15 @@ fn benchmark_encoder(
     let mut total_bytes = 0usize;
 
     for _ in 0..iterations {
-        for result in encoder.encode_nv12(nv12_data) {
-            match result {
-                Ok(data) => {
+        match encoder.encode_nv12(nv12_data, EncodeFrameOptions::default()) {
+            Ok(packets) => {
+                for packet in packets {
                     success_count += 1;
-                    total_bytes += data.len();
+                    total_bytes += packet.data.len();
                 }
-                Err(e) => {
-                    eprintln!("Encode error: {e:?}");
-                }
+            }
+            Err(e) => {
+                eprintln!("Encode error: {e:?}");
             }
         }
     }
@@ -107,18 +105,15 @@ struct BenchCase<'a> {
     codec: CodecType,
     width: u32,
     height: u32,
-    profile: EncoderProfile,
+    latency_mode: LatencyMode,
     iterations: u32,
 }
 
 fn run_case(results: &mut Vec<BenchResult>, case: &BenchCase<'_>, nv12_data: &[u8]) {
-    match Encoder::new(
-        case.codec,
-        case.width,
-        case.height,
-        case.profile,
-        common::bt709_sdr_limited(),
-    ) {
+    let config = EncoderConfig::new(case.codec, case.width, case.height)
+        .latency_mode(case.latency_mode)
+        .color(common::bt709_sdr_limited());
+    match Encoder::open(config) {
         Ok(mut encoder) => {
             results.push(benchmark_encoder(
                 case.name,
@@ -195,7 +190,7 @@ fn main() {
             codec,
             width: 1920,
             height: 1080,
-            profile: EncoderProfile::Offline,
+            latency_mode: LatencyMode::Quality,
             iterations: 100,
         };
         run_case(&mut results, &case, &nv12_data);
@@ -215,7 +210,7 @@ fn main() {
             codec,
             width: screen_width,
             height: screen_height,
-            profile: EncoderProfile::Realtime,
+            latency_mode: LatencyMode::Realtime,
             iterations: 50,
         };
         run_case(&mut results, &case, &nv12_data);

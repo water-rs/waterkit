@@ -1,8 +1,11 @@
 //! AV1 software encoding (rav1e) and decoding (rav1d).
 
-#[cfg(waterkit_av1_software_encode)]
-use crate::EncoderProfile;
 use crate::{CodecError, DecodePacket, DecodedPixelLayout};
+#[cfg(waterkit_av1_software_encode)]
+use crate::{
+    DEFAULT_FRAME_RATE, EncodeFrameOptions, EncodedPacket, EncoderConfig as CrateEncoderConfig,
+    InputPixelFormat, LatencyMode,
+};
 #[cfg(waterkit_av1_software_encode)]
 use num_traits::FromPrimitive;
 use rav1d::include::dav1d::data::Dav1dData;
@@ -15,17 +18,19 @@ use rav1d::include::dav1d::picture::Dav1dPicture;
 use rav1d::src::lib as rav1d_lib;
 #[cfg(waterkit_av1_software_encode)]
 use rav1e::prelude::*;
+#[cfg(waterkit_av1_software_encode)]
+use std::collections::BTreeMap;
 use std::fmt;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
+#[cfg(waterkit_av1_software_encode)]
+use std::time::Duration;
 use std::{ptr, slice};
 #[cfg(all(
     not(any(target_os = "android", target_arch = "wasm32")),
     any(test, not(target_vendor = "apple"))
 ))]
 use waterkit_video_core::CicpColor;
-#[cfg(waterkit_av1_software_encode)]
-use waterkit_video_core::VideoColorInfo;
 
 /// `EAGAIN` as `rav1d` reports it: "no picture yet, send more data".
 ///
@@ -60,6 +65,9 @@ pub struct Av1Encoder {
     ctx: Context<u8>,
     width: usize,
     height: usize,
+    frame_rate: u32,
+    frame_count: u64,
+    submitted_pts: BTreeMap<u64, Duration>,
 }
 
 #[cfg(waterkit_av1_software_encode)]
@@ -74,13 +82,22 @@ impl fmt::Debug for Av1Encoder {
 
 #[cfg(waterkit_av1_software_encode)]
 impl Av1Encoder {
-    pub fn new(
-        width: usize,
-        height: usize,
-        profile: EncoderProfile,
-        color: VideoColorInfo,
-    ) -> Result<Self, CodecError> {
-        let realtime = matches!(profile, EncoderProfile::Realtime);
+    pub fn new(config: &CrateEncoderConfig) -> Result<Self, CodecError> {
+        if config.pixel_format != InputPixelFormat::Nv12 {
+            return Err(CodecError::Unsupported(
+                "10-bit P010 encoding is not supported by the AV1 encoder".into(),
+            ));
+        }
+        if config.enable_ltr {
+            return Err(CodecError::Unsupported(
+                "long-term reference frames are not supported by the AV1 encoder".into(),
+            ));
+        }
+        let fast = matches!(
+            config.latency_mode,
+            LatencyMode::Realtime | LatencyMode::LowLatency
+        );
+        let color = config.color;
         if color.dolby_vision {
             return Err(CodecError::Unsupported(
                 "AV1 encoder cannot preserve Dolby Vision metadata".into(),
@@ -109,30 +126,45 @@ impl Av1Encoder {
                 ))
             })?,
         };
+        let frame_rate = config.frame_rate.unwrap_or(DEFAULT_FRAME_RATE);
+        let bitrate = match config.bitrate {
+            Some(bps) => i32::try_from(bps)
+                .map_err(|_| CodecError::InitializationFailed("AV1 bitrate exceeds i32".into()))?,
+            None => 0,
+        };
+        let mut enc_cfg = EncoderConfig {
+            width: config.width as usize,
+            height: config.height as usize,
+            bit_depth: 8,
+            chroma_sampling: ChromaSampling::Cs420,
+            time_base: Rational::new(1, u64::from(frame_rate)),
+            bitrate,
+            // Realtime/LowLatency capture trades compression efficiency for speed;
+            // Quality encoding keeps the balanced preset.
+            speed_settings: SpeedSettings::from_preset(if fast { 10 } else { 6 }),
+            low_latency: true,
+            pixel_range: if cicp.full_range {
+                PixelRange::Full
+            } else {
+                PixelRange::Limited
+            },
+            color_description: Some(color_description),
+            content_light: color.content_light_level.map(|level| ContentLight {
+                max_content_light_level: level.max_content_light_level(),
+                max_frame_average_light_level: level.max_frame_average_light_level(),
+            }),
+            mastering_display: None,
+            ..Default::default()
+        };
+        if let Some(interval) = config.keyframe_interval {
+            enc_cfg.max_key_frame_interval = u64::from(interval);
+        } else if config.latency_mode == LatencyMode::LowLatency {
+            enc_cfg.max_key_frame_interval = u64::from(u32::MAX);
+        }
+
         let cfg = Config::new()
-            .with_encoder_config(EncoderConfig {
-                width,
-                height,
-                bit_depth: 8,
-                chroma_sampling: ChromaSampling::Cs420,
-                // Realtime capture trades compression efficiency for speed;
-                // offline encoding keeps the balanced preset.
-                speed_settings: SpeedSettings::from_preset(if realtime { 10 } else { 6 }),
-                low_latency: true,
-                pixel_range: if cicp.full_range {
-                    PixelRange::Full
-                } else {
-                    PixelRange::Limited
-                },
-                color_description: Some(color_description),
-                content_light: color.content_light_level.map(|level| ContentLight {
-                    max_content_light_level: level.max_content_light_level(),
-                    max_frame_average_light_level: level.max_frame_average_light_level(),
-                }),
-                mastering_display: None,
-                ..Default::default()
-            })
-            .with_threads(if realtime {
+            .with_encoder_config(enc_cfg)
+            .with_threads(if fast {
                 std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get)
             } else {
                 4
@@ -142,11 +174,22 @@ impl Av1Encoder {
             .new_context()
             .map_err(|e| CodecError::InitializationFailed(e.to_string()))?;
 
-        Ok(Self { ctx, width, height })
+        Ok(Self {
+            ctx,
+            width: config.width as usize,
+            height: config.height as usize,
+            frame_rate,
+            frame_count: 0,
+            submitted_pts: BTreeMap::new(),
+        })
     }
 
     /// Encode NV12 data to AV1.
-    pub fn encode_nv12(&mut self, nv12: &[u8]) -> Result<Vec<u8>, CodecError> {
+    pub fn encode_nv12(
+        &mut self,
+        nv12: &[u8],
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
         let y_size = self.width * self.height;
         let uv_size = y_size / 2; // Interleaved UV
         let expected_size = y_size + uv_size;
@@ -192,14 +235,30 @@ impl Av1Encoder {
             }
         }
 
-        self.ctx
-            .send_frame(f)
-            .map_err(|e| CodecError::EncodingFailed(e.to_string()))?;
+        let pts = opts
+            .pts
+            .unwrap_or_else(|| crate::default_frame_pts(self.frame_count, self.frame_rate));
+        self.submitted_pts.insert(self.frame_count, pts);
+        self.frame_count += 1;
+
+        if opts.force_keyframe {
+            let params = FrameParameters {
+                frame_type_override: FrameTypeOverride::Key,
+                ..Default::default()
+            };
+            self.ctx
+                .send_frame((f, params))
+                .map_err(|e| CodecError::EncodingFailed(e.to_string()))?;
+        } else {
+            self.ctx
+                .send_frame(f)
+                .map_err(|e| CodecError::EncodingFailed(e.to_string()))?;
+        }
 
         let mut output = Vec::new();
         loop {
             match self.ctx.receive_packet() {
-                Ok(pkt) => output.extend_from_slice(&pkt.data),
+                Ok(pkt) => output.push(self.packet_from_rav1e(pkt)),
                 Err(
                     EncoderStatus::Encoded
                     | EncoderStatus::NeedMoreData
@@ -227,20 +286,34 @@ impl Av1Encoder {
     /// returns packets once the encoder decides to emit, so a recording must
     /// call `flush` to receive the frames it already submitted. Each element
     /// is one encoded frame.
-    pub fn flush(&mut self) -> Result<Vec<Vec<u8>>, CodecError> {
+    pub fn flush(&mut self) -> Result<Vec<EncodedPacket>, CodecError> {
         self.ctx.flush();
 
         let mut packets = Vec::new();
         loop {
             match self.ctx.receive_packet() {
-                Ok(pkt) => packets.push(pkt.data),
+                Ok(pkt) => packets.push(self.packet_from_rav1e(pkt)),
                 Err(EncoderStatus::Encoded | EncoderStatus::NeedMoreData) => {}
                 Err(EncoderStatus::LimitReached) => break,
                 Err(e) => return Err(CodecError::EncodingFailed(e.to_string())),
             }
         }
+        self.submitted_pts.clear();
 
         Ok(packets)
+    }
+
+    fn packet_from_rav1e(&mut self, pkt: Packet<u8>) -> EncodedPacket {
+        let pts = self
+            .submitted_pts
+            .remove(&pkt.input_frameno)
+            .unwrap_or_else(|| crate::default_frame_pts(pkt.input_frameno, self.frame_rate));
+        EncodedPacket {
+            data: pkt.data,
+            is_keyframe: pkt.frame_type == FrameType::KEY,
+            pts,
+            dts: pts,
+        }
     }
 }
 

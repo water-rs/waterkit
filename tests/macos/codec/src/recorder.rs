@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
-use waterkit_codec::{CodecType, Encoder, EncoderProfile};
+use waterkit_codec::{CodecType, EncodeFrameOptions, Encoder, EncoderConfig, LatencyMode};
 use waterkit_screen::{ScreenStream, StreamConfig, screens};
 
 const TARGET_FPS: u64 = 30;
@@ -213,12 +213,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Create encoder
     println!("Creating H.265 encoder...");
-    let mut encoder = Encoder::new(
-        CodecType::H265,
-        width,
-        height,
-        EncoderProfile::Realtime,
-        common::bt709_sdr_limited(),
+    let mut encoder = Encoder::open(
+        EncoderConfig::new(CodecType::H265, width, height)
+            .latency_mode(LatencyMode::Realtime)
+            .frame_rate(30)
+            .color(common::bt709_sdr_limited()),
     )?;
     println!("Encoder ready!");
 
@@ -252,20 +251,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 // Encode
                 let encode_start = Instant::now();
-                for result in encoder.encode_nv12(&captured.nv12_data) {
-                    match result {
-                        Ok(data) => {
-                            stats.encode_times.push(encode_start.elapsed());
+                match encoder.encode_nv12(&captured.nv12_data, EncodeFrameOptions::default()) {
+                    Ok(packets) => {
+                        stats.encode_times.push(encode_start.elapsed());
 
-                            if !data.is_empty() {
-                                output_file.write_all(&data)?;
-                                stats.total_bytes += data.len();
+                        for packet in packets {
+                            if !packet.data.is_empty() {
+                                output_file.write_all(&packet.data)?;
+                                stats.total_bytes += packet.data.len();
                                 stats.successful_frames += 1;
                             }
                         }
-                        Err(e) => {
-                            eprintln!("\rEncode error: {e:?}");
-                        }
+                    }
+                    Err(e) => {
+                        eprintln!("\rEncode error: {e:?}");
                     }
                 }
             }

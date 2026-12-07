@@ -174,7 +174,7 @@ async fn run_one<S: Shape>(
     });
     let paths =
         changes.filter_map(|change| async move { change.ok().map(|_| HostEvent::PathChanged) });
-    let mut events = futures::stream::select(stop, paths);
+    let mut events = Box::pin(futures::stream::select(stop, paths));
     let reason = S::run(&config, &mut platform, &mut events, &report).await;
     platform.teardown().await;
     finish(&report, reason);

@@ -33,7 +33,7 @@ pub use ipnet;
 #[doc(hidden)]
 pub mod __private {
     #[cfg(target_os = "linux")]
-    pub use crate::sys::linux::{AsDatagram, AsTunnel, service};
+    pub use crate::sys::linux::service::{datagram_main, tunnel_main};
 }
 
 /// Exports `T` as the app's tunnel: `export!(MyTunnel)` for a [`Tunnel`],
@@ -42,22 +42,22 @@ pub mod __private {
 #[macro_export]
 macro_rules! export {
     (datagram: $protocol:ty) => {
-        $crate::__export_entry!($crate::__private::AsDatagram<$protocol>);
+        $crate::__export_entry!(datagram_main, $protocol);
     };
     ($protocol:ty) => {
-        $crate::__export_entry!($crate::__private::AsTunnel<$protocol>);
+        $crate::__export_entry!(tunnel_main, $protocol);
     };
 }
 
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __export_entry {
-    ($shape:ty) => {
+    ($main:ident, $protocol:ty) => {
         /// The service entry `water` packages the VPN host from.
         #[cfg(target_os = "linux")]
         #[unsafe(no_mangle)]
         pub extern "C" fn waterkit_vpn_service_main() -> i32 {
-            $crate::__private::service::main::<$shape>()
+            $crate::__private::$main::<$protocol>()
         }
     };
 }

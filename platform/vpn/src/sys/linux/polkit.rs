@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 #[zbus::proxy(
     interface = "org.freedesktop.PolicyKit1.Authority",
@@ -14,12 +14,12 @@ trait Authority {
     #[allow(clippy::type_complexity)]
     fn check_authorization(
         &self,
-        subject: &(&str, HashMap<&str, Value<'_>>),
+        subject: &(&str, HashMap<&str, Variant<'_>>),
         action_id: &str,
         details: HashMap<&str, &str>,
         flags: u32,
         cancellation_id: &str,
-    ) -> zbus::Result<(bool, bool, HashMap<String, OwnedValue>)>;
+    ) -> zbus::Result<(bool, bool, HashMap<String, OwnedVariant>)>;
 }
 
 /// `AllowUserInteraction`: polkit may ask the user to authenticate.
@@ -58,12 +58,12 @@ pub(crate) async fn authorized(
         HashMap::from([
             (
                 "pid",
-                Value::from(u32::try_from(pid).map_err(|error| error.to_string())?),
+                Variant::from(u32::try_from(pid).map_err(|error| error.to_string())?),
             ),
-            ("start-time", Value::from(start_time)),
+            ("start-time", Variant::from(start_time)),
             (
                 "uid",
-                Value::from(i32::try_from(uid).map_err(|error| error.to_string())?),
+                Variant::from(i32::try_from(uid).map_err(|error| error.to_string())?),
             ),
         ]),
     );

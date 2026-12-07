@@ -34,7 +34,7 @@ pub(crate) fn bundle_id() -> Result<&'static str, String> {
 
 /// A protocol shape the service runs: [`Tunnel`](crate::Tunnel) or
 /// [`Datagram`](crate::Datagram).
-pub trait Shape: Send + 'static {
+pub(crate) trait Shape: Send + 'static {
     /// The protocol's config.
     type Config: serde::de::DeserializeOwned + Send + Sync + 'static;
 
@@ -53,8 +53,19 @@ enum Command {
     Disconnect,
 }
 
-/// Runs the service; the exit status `export!`'s entry returns.
-pub fn main<S: Shape>() -> i32 {
+/// Runs the service for a [`Tunnel`](crate::Tunnel); the exit status
+/// `export!`'s entry returns.
+pub fn tunnel_main<T: crate::Tunnel>() -> i32 {
+    main::<super::AsTunnel<T>>()
+}
+
+/// Runs the service for a [`Datagram`](crate::Datagram); the exit status
+/// `export!`'s entry returns.
+pub fn datagram_main<D: crate::Datagram>() -> i32 {
+    main::<super::AsDatagram<D>>()
+}
+
+fn main<S: Shape>() -> i32 {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

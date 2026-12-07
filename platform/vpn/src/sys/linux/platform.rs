@@ -3,7 +3,6 @@
 //! own traffic outside it, and DNS through systemd-resolved.
 
 use std::io;
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use futures::TryStreamExt;

@@ -4,7 +4,7 @@ mod dns;
 mod firewall;
 mod platform;
 mod polkit;
-pub mod service;
+pub(crate) mod service;
 
 use std::io;
 use std::net::SocketAddr;
@@ -44,10 +44,10 @@ impl Protector {
 }
 
 /// Runs a [`Tunnel`](crate::Tunnel) in the service.
-pub struct AsTunnel<T>(std::marker::PhantomData<T>);
+pub(crate) struct AsTunnel<T>(std::marker::PhantomData<T>);
 
 /// Runs a [`Datagram`](crate::Datagram) in the service.
-pub struct AsDatagram<D>(std::marker::PhantomData<D>);
+pub(crate) struct AsDatagram<D>(std::marker::PhantomData<D>);
 
 impl<T: crate::Tunnel> service::Shape for AsTunnel<T> {
     type Config = T::Config;

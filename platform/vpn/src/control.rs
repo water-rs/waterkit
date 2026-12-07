@@ -7,8 +7,8 @@ use crate::profile::ProfileOptions;
 use crate::{Traffic, VpnStatus};
 
 /// What the app asks the host.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) enum Request {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
     /// Connect with this config, replacing a running tunnel.
     Connect {
         config: serde_json::Value,
@@ -23,8 +23,8 @@ pub(crate) enum Request {
 
 /// What the host tells the app: every status change, unprompted, and an
 /// answer to each request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) enum Event {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Event {
     /// The tunnel's status changed.
     Status(VpnStatus),
     /// The traffic so far, answering [`Request::Traffic`].

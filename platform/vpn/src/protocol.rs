@@ -78,7 +78,7 @@ pub trait Datagram: Protocol {
 
 /// Packets queued in one reused buffer.
 #[derive(Debug, Default)]
-pub(crate) struct Outbox {
+pub struct Outbox {
     bytes: Vec<u8>,
     ends: Vec<usize>,
 }
@@ -107,7 +107,7 @@ impl Outbox {
 
 /// What a [`Datagram`] call produced.
 #[derive(Debug, Default)]
-pub(crate) struct Effects {
+pub struct Effects {
     pub(crate) transmit: Outbox,
     pub(crate) deliver: Outbox,
     pub(crate) establish: Option<TunnelSettings>,

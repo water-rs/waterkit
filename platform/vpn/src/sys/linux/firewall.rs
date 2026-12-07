@@ -28,7 +28,7 @@ fn nft_error(error: impl std::fmt::Display) -> TunnelError {
     TunnelError::Platform(format!("nftables (the `nft` tool) failed: {error}"))
 }
 
-fn accept_if(left: Expression<'static>, right: Expression<'static>) -> Statement<'static> {
+const fn accept_if(left: Expression<'static>, right: Expression<'static>) -> Statement<'static> {
     Statement::Match(Match {
         left,
         right,
@@ -36,7 +36,7 @@ fn accept_if(left: Expression<'static>, right: Expression<'static>) -> Statement
     })
 }
 
-fn rule(statements: Vec<Statement<'static>>) -> NfListObject<'static> {
+const fn rule(statements: Vec<Statement<'static>>) -> NfListObject<'static> {
     NfListObject::Rule(Rule {
         family: NfFamily::INet,
         table: Cow::Borrowed(TABLE),
@@ -51,7 +51,7 @@ fn rule(statements: Vec<Statement<'static>>) -> NfListObject<'static> {
 /// Installs the table: outgoing traffic is dropped unless it leaves through
 /// loopback or `device`, carries the bypass mark, or, with `allow_lan`,
 /// goes to the local network.
-pub(crate) fn block(device: &str, allow_lan: bool) -> Result<(), TunnelError> {
+pub fn block(device: &str, allow_lan: bool) -> Result<(), TunnelError> {
     let mut batch = Batch::new();
     let table = NfListObject::Table(Table {
         family: NfFamily::INet,
@@ -115,7 +115,7 @@ pub(crate) fn block(device: &str, allow_lan: bool) -> Result<(), TunnelError> {
 }
 
 /// Removes the table.
-pub(crate) fn unblock() -> Result<(), TunnelError> {
+pub fn unblock() -> Result<(), TunnelError> {
     let mut batch = Batch::new();
     let table = NfListObject::Table(Table {
         family: NfFamily::INet,

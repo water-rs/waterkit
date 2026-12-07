@@ -328,7 +328,7 @@ async fn a_failed_first_connect_fails_without_retrying() {
         type Config = ();
     }
     impl Tunnel for Refused {
-        async fn connect(_: &(), _: &Network) -> Result<(Self, TunnelSettings), TunnelError> {
+        async fn connect((): &(), _: &Network) -> Result<(Self, TunnelSettings), TunnelError> {
             Err(TunnelError::Protocol("refused".to_owned()))
         }
         async fn send(&self, _: &[u8]) -> io::Result<()> {

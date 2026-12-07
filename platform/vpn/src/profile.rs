@@ -14,7 +14,7 @@ pub struct Profile<C> {
 
 /// The system-facing part of a [`Profile`], persisted beside the config.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ProfileOptions {
+pub struct ProfileOptions {
     pub(crate) block_outside_tunnel: bool,
     pub(crate) allow_lan: bool,
     pub(crate) on_demand: Vec<OnDemandRule>,

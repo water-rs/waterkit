@@ -43,7 +43,7 @@ fn start_time(pid: i32) -> std::io::Result<u64> {
 }
 
 /// Whether the process `pid` of user `uid` may use `action`.
-pub(crate) async fn authorized(
+pub async fn authorized(
     bus: &zbus::Connection,
     action: &str,
     pid: i32,

@@ -19,14 +19,14 @@ use crate::{Disconnect, TunnelError, VpnStatus};
 /// The service name the crate declares in
 /// `[[package.metadata.waterui.service]]`; the runtime directory and the
 /// polkit action are named `<bundle id>.vpn` after it.
-pub(crate) const SERVICE_NAME: &str = "vpn";
+pub const SERVICE_NAME: &str = "vpn";
 
 /// The control socket's name inside the runtime directory.
-pub(crate) const SOCKET_NAME: &str = "control.sock";
+pub const SOCKET_NAME: &str = "control.sock";
 
 /// The app's bundle identifier, which `water` exposes to every crate it
 /// builds.
-pub(crate) fn bundle_id() -> Result<&'static str, String> {
+pub fn bundle_id() -> Result<&'static str, String> {
     option_env!("WATERUI_BUNDLE_ID").ok_or_else(|| {
         "waterkit-vpn was built outside `water`, which supplies WATERUI_BUNDLE_ID".to_owned()
     })
@@ -34,7 +34,7 @@ pub(crate) fn bundle_id() -> Result<&'static str, String> {
 
 /// A protocol shape the service runs: [`Tunnel`](crate::Tunnel) or
 /// [`Datagram`](crate::Datagram).
-pub(crate) trait Shape: Send + 'static {
+pub trait Shape: Send + 'static {
     /// The protocol's config.
     type Config: serde::de::DeserializeOwned + Send + Sync + 'static;
 
@@ -55,12 +55,14 @@ enum Command {
 
 /// Runs the service for a [`Tunnel`](crate::Tunnel); the exit status
 /// `export!`'s entry returns.
+#[must_use]
 pub fn tunnel_main<T: crate::Tunnel>() -> i32 {
     main::<super::AsTunnel<T>>()
 }
 
 /// Runs the service for a [`Datagram`](crate::Datagram); the exit status
 /// `export!`'s entry returns.
+#[must_use]
 pub fn datagram_main<D: crate::Datagram>() -> i32 {
     main::<super::AsDatagram<D>>()
 }

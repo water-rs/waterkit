@@ -8,7 +8,7 @@ use socket2::Socket;
 /// The provider's own sockets never enter its tunnel: Network Extension
 /// routes traffic from the provider process outside it.
 #[derive(Debug, Default)]
-pub(crate) struct Protector;
+pub struct Protector;
 
 impl Protector {
     #[cfg(test)]

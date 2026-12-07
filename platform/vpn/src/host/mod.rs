@@ -26,7 +26,7 @@ mod tests;
 const MAX_PACKET: usize = 65_535;
 
 /// The platform's virtual interface.
-pub(crate) trait Device: Clone + Send + Sync + 'static {
+pub trait Device: Clone + Send + Sync + 'static {
     /// Reads one IP packet the device sent.
     fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
     /// Writes one IP packet to the device.
@@ -34,7 +34,7 @@ pub(crate) trait Device: Clone + Send + Sync + 'static {
 }
 
 /// What a platform gives the host.
-pub(crate) trait Platform: Send {
+pub trait Platform: Send {
     /// The platform's device.
     type Device: Device;
 
@@ -51,7 +51,7 @@ pub(crate) trait Platform: Send {
 
 /// Something that interrupts a running tunnel.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum HostEvent {
+pub enum HostEvent {
     /// Stop, for this reason.
     Stop(Disconnect),
     /// The underlying network changed.
@@ -60,7 +60,7 @@ pub(crate) enum HostEvent {
 
 /// The tunnel's traffic counters, shared with whoever reports them.
 #[derive(Debug, Default)]
-pub(crate) struct Counters {
+pub struct Counters {
     rx: AtomicU64,
     tx: AtomicU64,
 }
@@ -85,7 +85,7 @@ impl Counters {
 
 /// Where the host reports to.
 #[derive(Debug, Clone)]
-pub(crate) struct Report {
+pub struct Report {
     pub(crate) status: watch::Sender<VpnStatus>,
     pub(crate) counters: Arc<Counters>,
 }
@@ -107,7 +107,7 @@ async fn next_event(events: &mut (impl Stream<Item = HostEvent> + Unpin)) -> Hos
 }
 
 /// Runs a [`Tunnel`] until it stops, returning why.
-pub(crate) async fn run_tunnel<T: Tunnel, P: Platform>(
+pub async fn run_tunnel<T: Tunnel, P: Platform>(
     config: &T::Config,
     platform: &mut P,
     events: &mut (impl Stream<Item = HostEvent> + Unpin + Send),
@@ -270,7 +270,7 @@ async fn sleep_until(deadline: Option<Instant>) {
 }
 
 /// Runs a [`Datagram`] state machine until it stops, returning why.
-pub(crate) async fn run_datagram<D: Datagram, P: Platform>(
+pub async fn run_datagram<D: Datagram, P: Platform>(
     config: &D::Config,
     platform: &mut P,
     events: &mut (impl Stream<Item = HostEvent> + Unpin + Send),

@@ -23,7 +23,7 @@ trait Manager {
 }
 
 /// systemd-resolved, reached over the system bus.
-pub(crate) struct Resolved {
+pub struct Resolved {
     manager: ManagerProxy<'static>,
 }
 

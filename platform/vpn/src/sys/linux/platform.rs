@@ -27,7 +27,7 @@ const DEVICE_NAME: &str = "wkvpn%d";
 
 /// The TUN device.
 #[derive(Clone)]
-pub(crate) struct TunDevice {
+pub struct TunDevice {
     device: Arc<tun_rs::AsyncDevice>,
 }
 
@@ -43,7 +43,7 @@ impl Device for TunDevice {
 
 /// The Linux platform: the device, once created, and what the host set up
 /// for it, undone by [`LinuxPlatform::teardown`].
-pub(crate) struct LinuxPlatform {
+pub struct LinuxPlatform {
     netlink: Handle,
     resolved: super::dns::Resolved,
     device: Option<(TunDevice, u32)>,
@@ -97,10 +97,10 @@ impl LinuxPlatform {
         if let Err(error) = self.flush_table().await {
             tracing::error!(%error, "removing the tunnel's routes failed");
         }
-        if let Some((_, index)) = self.device.take() {
-            if let Err(error) = self.resolved.apply(index, None).await {
-                tracing::error!(%error, "reverting the tunnel's DNS failed");
-            }
+        if let Some((_, index)) = self.device.take()
+            && let Err(error) = self.resolved.apply(index, None).await
+        {
+            tracing::error!(%error, "reverting the tunnel's DNS failed");
         }
     }
 
@@ -333,21 +333,21 @@ impl Platform for LinuxPlatform {
     type Device = TunDevice;
 
     async fn establish(&mut self, settings: &TunnelSettings) -> Result<TunDevice, TunnelError> {
-        let (device, index) = match &self.device {
-            Some(existing) => existing.clone(),
-            None => {
-                let created = self.create_device().await?;
-                self.device = Some(created.clone());
-                if self.options.block_outside_tunnel {
-                    let name =
-                        created.0.device.name().map_err(|error| {
-                            platform_error("reading the TUN device name", error)
-                        })?;
-                    super::firewall::block(&name, self.options.allow_lan)?;
-                    self.blocking = true;
-                }
-                created
+        let (device, index) = if let Some(existing) = &self.device {
+            existing.clone()
+        } else {
+            let created = self.create_device().await?;
+            self.device = Some(created.clone());
+            if self.options.block_outside_tunnel {
+                let name = created
+                    .0
+                    .device
+                    .name()
+                    .map_err(|error| platform_error("reading the TUN device name", error))?;
+                super::firewall::block(&name, self.options.allow_lan)?;
+                self.blocking = true;
             }
+            created
         };
         self.apply(index, settings).await?;
         Ok(device)

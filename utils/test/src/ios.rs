@@ -388,12 +388,17 @@ fn find_xctestrun(dir: &Path) -> Result<PathBuf> {
 /// harness's interactive switch in the test host's environment: `xcodebuild`
 /// hands each `TEST_RUNNER_`-prefixed variable to the test process without
 /// the prefix. Going through `env` carries it over SSH as well.
+///
+/// `app_id_prefix_env` names the App ID prefix the app is signed with, so the
+/// suite can address its `keychain-access-groups` entitlement.
 fn test_without_building_args<'a>(
     xctestrun: &'a str,
     specifier: &'a str,
     interactive: bool,
+    app_id_prefix_env: &'a str,
 ) -> Vec<&'a str> {
     vec![
+        app_id_prefix_env,
         if interactive {
             "TEST_RUNNER_WATERKIT_TEST_INTERACTIVE=1"
         } else {
@@ -440,6 +445,10 @@ trait Destination {
     /// The `xcodebuild -destination` specifier of the machine the suite runs
     /// on.
     fn specifier(&self) -> Result<String>;
+
+    /// `TEST_RUNNER_WATERKIT_TEST_APP_ID_PREFIX=<prefix>`: the App ID prefix
+    /// the app is signed with on this destination.
+    fn app_id_prefix_env(&self) -> String;
 
     /// The `xcodebuild -destination` specifier the app and test bundle are
     /// built for on this Mac.
@@ -942,6 +951,12 @@ impl Destination for Simulator {
         Vec::new()
     }
 
+    /// The ad hoc prefix of the simulator entitlements'
+    /// `application-identifier`.
+    fn app_id_prefix_env(&self) -> String {
+        "TEST_RUNNER_WATERKIT_TEST_APP_ID_PREFIX=WATERKIT".to_owned()
+    }
+
     fn specifier(&self) -> Result<String> {
         self.ensure_booted()?;
         Ok(format!("platform=iOS Simulator,id={}", self.udid))
@@ -1032,6 +1047,7 @@ impl Destination for Simulator {
 
     fn run_tests(&self, feature: &str, interactive: bool, products: &TestProducts) -> Result<()> {
         let specifier = self.specifier()?;
+        let app_id_prefix_env = self.app_id_prefix_env();
         let xctestrun = products.xctestrun.to_str().ok_or_else(|| {
             eyre::eyre!(
                 "xctestrun path {} is not valid UTF-8",
@@ -1048,14 +1064,16 @@ impl Destination for Simulator {
         // `store_test_begin`'s session writes the configuration, and the
         // suite's later launch then binds to it.
         if matches!(feature, "full" | "store") {
-            let mut args = test_without_building_args(xctestrun, &specifier, interactive);
+            let mut args =
+                test_without_building_args(xctestrun, &specifier, interactive, &app_id_prefix_env);
             args.push("-only-testing:WaterKitTestTests/StoreKitEnvironmentTests");
             let mut command = Command::new("env");
             command.args(args);
             run_xcodebuild_test(command, "register the StoreKit Test environment")?;
         }
 
-        let mut args = test_without_building_args(xctestrun, &specifier, interactive);
+        let mut args =
+            test_without_building_args(xctestrun, &specifier, interactive, &app_id_prefix_env);
         args.push("-only-testing:WaterKitTestTests/WaterKitTestTests");
         let mut command = Command::new("env");
         command.args(args);
@@ -1123,6 +1141,11 @@ impl<H: DeviceHost> Destination for Device<H> {
         ]
     }
 
+    /// Automatic provisioning prefixes the App ID with the team ID.
+    fn app_id_prefix_env(&self) -> String {
+        format!("TEST_RUNNER_WATERKIT_TEST_APP_ID_PREFIX={}", self.team)
+    }
+
     fn specifier(&self) -> Result<String> {
         // `xcodebuild -destination` names a device by UDID or by name.
         let key =
@@ -1162,8 +1185,12 @@ impl<H: DeviceHost> Destination for Device<H> {
     }
 
     fn run_tests(&self, _feature: &str, interactive: bool, products: &TestProducts) -> Result<()> {
-        self.host
-            .test_without_building(products, &self.specifier()?, interactive)
+        self.host.test_without_building(
+            products,
+            &self.specifier()?,
+            interactive,
+            &self.app_id_prefix_env(),
+        )
     }
 
     fn report(&self) -> Result<String> {
@@ -1216,9 +1243,11 @@ trait DeviceHost {
         products: &TestProducts,
         specifier: &str,
         interactive: bool,
+        app_id_prefix_env: &str,
     ) -> Result<()> {
         let xctestrun = self.stage(products)?;
-        let mut args = test_without_building_args(&xctestrun, specifier, interactive);
+        let mut args =
+            test_without_building_args(&xctestrun, specifier, interactive, app_id_prefix_env);
         // Keep the environment-registration test out of the suite's launch:
         // it exists to seed the StoreKit Test environment in its own process
         // on the simulator, and must never run inside the suite itself.

@@ -72,6 +72,11 @@ pub struct IosArgs {
     /// Path to the crate to run
     crate_path: PathBuf,
 
+    /// Enable cases that need someone to act on the device during the run,
+    /// such as switching its network
+    #[arg(long)]
+    interactive: bool,
+
     #[command(flatten)]
     device: Option<DeviceArgs>,
 }
@@ -105,7 +110,7 @@ pub fn run(args: IosArgs) -> Result<()> {
     let feature = harness_feature(&args.crate_path)?;
 
     match args.device {
-        None => run_on(&root, feature, &Simulator::select()?),
+        None => run_on(&root, feature, args.interactive, &Simulator::select()?),
         Some(DeviceArgs {
             device,
             team,
@@ -117,6 +122,7 @@ pub fn run(args: IosArgs) -> Result<()> {
             run_on(
                 &root,
                 feature,
+                args.interactive,
                 &Device {
                     id: device,
                     team,
@@ -131,6 +137,7 @@ pub fn run(args: IosArgs) -> Result<()> {
         }) => run_on(
             &root,
             feature,
+            args.interactive,
             &Device {
                 id: device,
                 team,
@@ -140,14 +147,19 @@ pub fn run(args: IosArgs) -> Result<()> {
     }
 }
 
-fn run_on(root: &Path, feature: &str, destination: &impl Destination) -> Result<()> {
+fn run_on(
+    root: &Path,
+    feature: &str,
+    interactive: bool,
+    destination: &impl Destination,
+) -> Result<()> {
     let library = build_library(root, destination.rust_target(), feature)?;
     let products = build_for_testing(root, destination, &library)?;
 
     destination.prepare(feature, &products)?;
 
     info!("{}", "Running the harness suite...".green().bold());
-    destination.run_tests(feature, &products)?;
+    destination.run_tests(feature, interactive, &products)?;
 
     let report_json = destination.report()?;
     let report = from_json(&report_json).context("Failed to parse the iOS test report")?;
@@ -320,7 +332,7 @@ fn build_for_testing(
         settings.push(setting);
     }
 
-    let specifier = destination.specifier()?;
+    let specifier = destination.build_specifier()?;
     let status = Command::new("xcodebuild")
         .current_dir(root)
         .arg("-quiet")
@@ -372,8 +384,22 @@ fn find_xctestrun(dir: &Path) -> Result<PathBuf> {
 
 /// The arguments of `xcodebuild test-without-building` for `xctestrun` on
 /// `specifier`.
-fn test_without_building_args<'a>(xctestrun: &'a str, specifier: &'a str) -> Vec<&'a str> {
+/// `env` arguments that run `xcodebuild test-without-building` with the
+/// harness's interactive switch in the test host's environment: `xcodebuild`
+/// hands each `TEST_RUNNER_`-prefixed variable to the test process without
+/// the prefix. Going through `env` carries it over SSH as well.
+fn test_without_building_args<'a>(
+    xctestrun: &'a str,
+    specifier: &'a str,
+    interactive: bool,
+) -> Vec<&'a str> {
     vec![
+        if interactive {
+            "TEST_RUNNER_WATERKIT_TEST_INTERACTIVE=1"
+        } else {
+            "TEST_RUNNER_WATERKIT_TEST_INTERACTIVE=0"
+        },
+        "xcodebuild",
         "test-without-building",
         "-xctestrun",
         xctestrun,
@@ -415,11 +441,17 @@ trait Destination {
     /// on.
     fn specifier(&self) -> Result<String>;
 
+    /// The `xcodebuild -destination` specifier the app and test bundle are
+    /// built for on this Mac.
+    fn build_specifier(&self) -> Result<String> {
+        self.specifier()
+    }
+
     /// Prepares, before the test run, what its cases need.
     fn prepare(&self, feature: &str, products: &TestProducts) -> Result<()>;
 
     /// Runs the test bundle on the destination for `feature`.
-    fn run_tests(&self, feature: &str, products: &TestProducts) -> Result<()>;
+    fn run_tests(&self, feature: &str, interactive: bool, products: &TestProducts) -> Result<()>;
 
     /// Reads the report the test wrote into the app's data container.
     fn report(&self) -> Result<String>;
@@ -998,7 +1030,7 @@ impl Destination for Simulator {
         Ok(())
     }
 
-    fn run_tests(&self, feature: &str, products: &TestProducts) -> Result<()> {
+    fn run_tests(&self, feature: &str, interactive: bool, products: &TestProducts) -> Result<()> {
         let specifier = self.specifier()?;
         let xctestrun = products.xctestrun.to_str().ok_or_else(|| {
             eyre::eyre!(
@@ -1016,16 +1048,16 @@ impl Destination for Simulator {
         // `store_test_begin`'s session writes the configuration, and the
         // suite's later launch then binds to it.
         if matches!(feature, "full" | "store") {
-            let mut args = test_without_building_args(xctestrun, &specifier);
+            let mut args = test_without_building_args(xctestrun, &specifier, interactive);
             args.push("-only-testing:WaterKitTestTests/StoreKitEnvironmentTests");
-            let mut command = Command::new("xcodebuild");
+            let mut command = Command::new("env");
             command.args(args);
             run_xcodebuild_test(command, "register the StoreKit Test environment")?;
         }
 
-        let mut args = test_without_building_args(xctestrun, &specifier);
+        let mut args = test_without_building_args(xctestrun, &specifier, interactive);
         args.push("-only-testing:WaterKitTestTests/WaterKitTestTests");
-        let mut command = Command::new("xcodebuild");
+        let mut command = Command::new("env");
         command.args(args);
         run_xcodebuild_test(command, "run the harness suite on the simulator")
     }
@@ -1102,6 +1134,17 @@ impl<H: DeviceHost> Destination for Device<H> {
         Ok(format!("platform=iOS,{key}={}", self.id))
     }
 
+    /// A device attached to another Mac is not a destination here, so the
+    /// build targets any iOS device; the team's provisioning profile already
+    /// lists the registered device.
+    fn build_specifier(&self) -> Result<String> {
+        if H::ATTACHED_HERE {
+            self.specifier()
+        } else {
+            Ok("generic/platform=iOS".to_owned())
+        }
+    }
+
     /// Nothing can be granted from the host: iOS has no `simctl privacy` for a
     /// device, and its privacy permissions come only from the system prompt,
     /// answered on the device. The cases request what they need and report a
@@ -1118,9 +1161,9 @@ impl<H: DeviceHost> Destination for Device<H> {
         Ok(())
     }
 
-    fn run_tests(&self, _feature: &str, products: &TestProducts) -> Result<()> {
+    fn run_tests(&self, _feature: &str, interactive: bool, products: &TestProducts) -> Result<()> {
         self.host
-            .test_without_building(products, &self.specifier()?)
+            .test_without_building(products, &self.specifier()?, interactive)
     }
 
     fn report(&self) -> Result<String> {
@@ -1150,6 +1193,9 @@ impl<H: DeviceHost> Destination for Device<H> {
 
 /// The Mac a device is attached to.
 trait DeviceHost {
+    /// Whether that Mac is this one, where the build runs.
+    const ATTACHED_HERE: bool;
+
     /// A command that runs `program <args>` on that Mac.
     fn command(&self, program: &str, args: &[&str]) -> Result<Command>;
 
@@ -1165,14 +1211,19 @@ trait DeviceHost {
 
     /// Runs the test bundle on the device through
     /// `xcodebuild test-without-building` on that Mac.
-    fn test_without_building(&self, products: &TestProducts, specifier: &str) -> Result<()> {
+    fn test_without_building(
+        &self,
+        products: &TestProducts,
+        specifier: &str,
+        interactive: bool,
+    ) -> Result<()> {
         let xctestrun = self.stage(products)?;
-        let mut args = test_without_building_args(&xctestrun, specifier);
+        let mut args = test_without_building_args(&xctestrun, specifier, interactive);
         // Keep the environment-registration test out of the suite's launch:
         // it exists to seed the StoreKit Test environment in its own process
         // on the simulator, and must never run inside the suite itself.
         args.push("-only-testing:WaterKitTestTests/WaterKitTestTests");
-        let command = self.command("xcodebuild", &args)?;
+        let command = self.command("env", &args)?;
         run_xcodebuild_test(command, "run the harness suite on the device")
     }
 }
@@ -1184,6 +1235,8 @@ struct LocalHost {
 }
 
 impl DeviceHost for LocalHost {
+    const ATTACHED_HERE: bool = true;
+
     fn command(&self, program: &str, args: &[&str]) -> Result<Command> {
         let mut command = Command::new(program);
         command.args(args);
@@ -1264,6 +1317,8 @@ impl SshHost {
 }
 
 impl DeviceHost for SshHost {
+    const ATTACHED_HERE: bool = false;
+
     fn command(&self, program: &str, args: &[&str]) -> Result<Command> {
         self.ssh_command(&[&[program], args].concat())
     }

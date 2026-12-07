@@ -8570,6 +8570,7 @@ dependencies = [
  "bytes",
  "dejavu",
  "futures",
+ "futures-timer",
  "image",
  "qrcode",
  "swift-bridge",

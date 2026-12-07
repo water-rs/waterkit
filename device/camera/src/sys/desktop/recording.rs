@@ -13,7 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
-use waterkit_codec::{CodecType, Encoder, EncoderProfile, annex_b_to_length_prefixed};
+use waterkit_codec::{
+    CodecType, EncodeFrameOptions, EncodedPacket, Encoder, EncoderConfig, LatencyMode,
+    annex_b_to_length_prefixed,
+};
 use waterkit_video_container::{MuxerCodecType, VideoWriter};
 use yuv::{
     YuvBiPlanarImage, YuvBiPlanarImageMut, YuvChromaSubsampling, YuvConversionMode, YuvPackedImage,
@@ -127,7 +130,13 @@ impl RecordingPipeline {
         let mut choice = EncoderChoice::Av1;
 
         for &(codec, name) in codecs {
-            match Encoder::new(codec, width, height, EncoderProfile::Realtime, color) {
+            let mut config = EncoderConfig::new(codec, width, height)
+                .latency_mode(LatencyMode::Realtime)
+                .color(color);
+            if fps > 0 {
+                config = config.frame_rate(fps);
+            }
+            match Encoder::open(config) {
                 Ok(enc) => {
                     choice = match codec {
                         CodecType::H264 => EncoderChoice::H264,
@@ -209,20 +218,20 @@ impl RecordingPipeline {
     }
 
     fn encode(&mut self, nv12: &[u8]) -> Result<(), CameraError> {
-        let mut packet = Vec::new();
-        for item in self.encoder.encode_nv12(nv12) {
-            let bytes =
-                item.map_err(|err| CameraError::RecordingError(format!("video encoder: {err}")))?;
-            packet.extend_from_slice(&bytes);
+        let packets = self
+            .encoder
+            .encode_nv12(nv12, EncodeFrameOptions::default())
+            .map_err(|err| CameraError::RecordingError(format!("video encoder: {err}")))?;
+        for packet in packets {
+            if !packet.data.is_empty() {
+                self.emit_packet(packet)?;
+            }
         }
-        if packet.is_empty() {
-            return Ok(());
-        }
-        self.emit_packet(packet)
+        Ok(())
     }
 
     /// Annex-B (h26x) or OBU (av1) packet → container sample.
-    fn emit_packet(&mut self, packet: Vec<u8>) -> Result<(), CameraError> {
+    fn emit_packet(&mut self, packet: EncodedPacket) -> Result<(), CameraError> {
         // Surface the codec configuration as soon as the encoder produces it;
         // VA-API only learns avcC once the first packet has been encoded.
         if let Some(config) = self.encoder.codec_config() {
@@ -231,17 +240,14 @@ impl RecordingPipeline {
 
         let (sample, is_keyframe) = match self.choice {
             EncoderChoice::H264 => {
-                let (avcc, keyframe) = annex_b_to_length_prefixed(&packet, false);
-                (avcc.unwrap_or(packet), keyframe)
+                let (avcc, keyframe) = annex_b_to_length_prefixed(&packet.data, false);
+                (avcc.unwrap_or(packet.data), keyframe || packet.is_keyframe)
             }
             EncoderChoice::H265 => {
-                let (avcc, keyframe) = annex_b_to_length_prefixed(&packet, true);
-                (avcc.unwrap_or(packet), keyframe)
+                let (avcc, keyframe) = annex_b_to_length_prefixed(&packet.data, true);
+                (avcc.unwrap_or(packet.data), keyframe || packet.is_keyframe)
             }
-            EncoderChoice::Av1 => {
-                let keyframe = packet_contains_sequence_header(&packet);
-                (packet, keyframe)
-            }
+            EncoderChoice::Av1 => (packet.data, packet.is_keyframe),
         };
 
         self.writer
@@ -623,6 +629,7 @@ pub(super) fn yuyv_to_nv12(yuyv: &[u8], width: u32, height: u32) -> Result<Vec<u
     Ok(nv12)
 }
 
+#[cfg(test)]
 fn read_leb128(data: &[u8]) -> Option<(usize, usize)> {
     let mut value = 0usize;
     for i in 0..8 {
@@ -637,6 +644,7 @@ fn read_leb128(data: &[u8]) -> Option<(usize, usize)> {
 
 /// Iterate the top-level OBUs of an AV1 packet, yielding
 /// `(obu_type, whole_obu_bytes)` pairs.
+#[cfg(test)]
 fn av1_obus(data: &[u8]) -> Vec<(u8, &[u8])> {
     let mut out = Vec::new();
     let mut pos = 0;
@@ -670,6 +678,7 @@ fn av1_obus(data: &[u8]) -> Vec<(u8, &[u8])> {
 
 /// Whether an AV1 packet contains a sequence header OBU — true exactly for
 /// keyframes in rav1e output.
+#[cfg(test)]
 fn packet_contains_sequence_header(data: &[u8]) -> bool {
     av1_obus(data).iter().any(|(ty, _)| *ty == 1)
 }
@@ -683,7 +692,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
-    use waterkit_codec::{DecodePacket, Decoder};
+    use waterkit_codec::{DecodePacket, Decoder, DecoderConfig};
     use waterkit_video_container::{VideoReader, probe_mp4_color_info};
 
     fn temp_path(name: &str) -> std::path::PathBuf {
@@ -731,8 +740,8 @@ mod tests {
             .samples()
             .map(|sample| sample.expect("every recorded sample must read back"))
             .collect();
-        let mut decoder =
-            Decoder::new(CodecType::Av1, None, width, height).expect("software AV1 decoder");
+        let mut decoder = Decoder::open(DecoderConfig::new(CodecType::Av1, width, height))
+            .expect("software AV1 decoder");
 
         for (data, pts, _) in samples {
             let timestamp_ns = u64::try_from(u128::from(pts) * 1_000_000_000 / timescale).unwrap();
@@ -1104,12 +1113,10 @@ mod tests {
     #[test]
     fn av1_codec_config_is_the_rav1e_configuration_record() {
         let (width, height) = (64u32, 48u32);
-        let mut encoder = Encoder::new(
-            CodecType::Av1,
-            width,
-            height,
-            EncoderProfile::Offline,
-            crate::VideoColorInfo::default(),
+        let mut encoder = Encoder::open(
+            EncoderConfig::new(CodecType::Av1, width, height)
+                .latency_mode(LatencyMode::Quality)
+                .color(crate::VideoColorInfo::default()),
         )
         .expect("software AV1 encoder is always available on desktop");
         // rav1e builds the AV1CodecConfigurationRecord at construction — no
@@ -1127,9 +1134,9 @@ mod tests {
         // rav1e queues submitted frames internally; every `encode_nv12`
         // yields nothing until `flush` drains the encoder.
         for _ in 0..8 {
-            for item in encoder.encode_nv12(&nv12) {
-                item.unwrap();
-            }
+            encoder
+                .encode_nv12(&nv12, EncodeFrameOptions::default())
+                .unwrap();
         }
         let packet = encoder
             .flush()
@@ -1137,6 +1144,7 @@ mod tests {
             .into_iter()
             .next()
             .expect("first packet holds the sequence header");
-        assert!(packet_contains_sequence_header(&packet));
+        assert!(packet.is_keyframe);
+        assert!(packet_contains_sequence_header(&packet.data));
     }
 }

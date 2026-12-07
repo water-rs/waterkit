@@ -5,10 +5,10 @@
 //! in the `gpu` submodule behind the `gpu` feature.
 
 #[cfg(waterkit_hw_codec_apple)]
-use {objc2_core_foundation::CFRetained, objc2_io_surface::IOSurfaceRef, std::ptr};
-
-#[cfg(all(waterkit_hw_codec_apple, feature = "gpu"))]
-use objc2_core_video::CVPixelBuffer;
+use {
+    objc2_core_foundation::CFRetained, objc2_core_video::CVPixelBuffer,
+    objc2_io_surface::IOSurfaceRef, std::ptr,
+};
 
 #[cfg(feature = "gpu")]
 mod gpu;
@@ -74,8 +74,7 @@ enum DecodedFrameInner {
     #[cfg(waterkit_hw_codec_apple)]
     Hardware {
         surface: CFRetained<IOSurfaceRef>,
-        /// Retained Core Video buffer used for Metal texture-cache interop.
-        #[cfg(feature = "gpu")]
+        /// Retained Core Video buffer for zero-copy Metal and Core Video interop.
         pixel_buffer: CFRetained<CVPixelBuffer>,
         width: u32,
         height: u32,
@@ -111,7 +110,6 @@ impl DecodedFrame {
         Self {
             inner: DecodedFrameInner::Hardware {
                 surface: frame.surface.clone(),
-                #[cfg(feature = "gpu")]
                 pixel_buffer: frame.pixel_buffer.clone(),
                 width: frame.width,
                 height: frame.height,
@@ -198,6 +196,34 @@ impl DecodedFrame {
             DecodedFrameInner::Software {
                 ref timestamp_ns, ..
             } => std::time::Duration::from_nanos(*timestamp_ns),
+        }
+    }
+
+    /// Returns the `IOSurface` backing a hardware-decoded frame on Apple platforms.
+    ///
+    /// Returns `None` for software-decoded frames (such as AV1).
+    #[cfg(waterkit_hw_codec_apple)]
+    #[must_use]
+    pub fn io_surface(&self) -> Option<&IOSurfaceRef> {
+        match self.inner {
+            DecodedFrameInner::Hardware { ref surface, .. } => Some(surface),
+            #[cfg(waterkit_software_frames)]
+            DecodedFrameInner::Software { .. } => None,
+        }
+    }
+
+    /// Returns the `CVPixelBuffer` backing a hardware-decoded frame on Apple platforms.
+    ///
+    /// Returns `None` for software-decoded frames (such as AV1).
+    #[cfg(waterkit_hw_codec_apple)]
+    #[must_use]
+    pub fn cv_pixel_buffer(&self) -> Option<&CVPixelBuffer> {
+        match self.inner {
+            DecodedFrameInner::Hardware {
+                ref pixel_buffer, ..
+            } => Some(pixel_buffer),
+            #[cfg(waterkit_software_frames)]
+            DecodedFrameInner::Software { .. } => None,
         }
     }
 

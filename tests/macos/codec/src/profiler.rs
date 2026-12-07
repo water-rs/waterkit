@@ -6,7 +6,7 @@ mod common;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use waterkit_codec::{CodecType, Encoder, EncoderProfile};
+use waterkit_codec::{CodecType, EncodeFrameOptions, Encoder, EncoderConfig, LatencyMode};
 use waterkit_screen::{ImageFormat, ScreenInfo, ScreenStream, StreamConfig, screens, screenshot};
 
 const ITERATIONS: u32 = 100;
@@ -107,12 +107,10 @@ fn measure_streaming_encode(primary: &ScreenInfo) -> Result<(), BoxError> {
     let stream = pollster::block_on(ScreenStream::start(primary, device, queue, &config))?;
     let (width, height) = stream.dimensions();
 
-    let mut encoder = Encoder::new(
-        CodecType::H265,
-        width,
-        height,
-        EncoderProfile::Offline,
-        common::bt709_sdr_limited(),
+    let mut encoder = Encoder::open(
+        EncoderConfig::new(CodecType::H265, width, height)
+            .latency_mode(LatencyMode::Quality)
+            .color(common::bt709_sdr_limited()),
     )?;
 
     // Wait for stream to warm up
@@ -135,9 +133,7 @@ fn measure_streaming_encode(primary: &ScreenInfo) -> Result<(), BoxError> {
             let nv12_data = vec![128u8; y_size + y_size / 2];
 
             let t = Instant::now();
-            for result in encoder.encode_nv12(&nv12_data) {
-                let _ = result;
-            }
+            let _ = encoder.encode_nv12(&nv12_data, EncodeFrameOptions::default());
             encode_time += t.elapsed();
             frame_count += 1;
         }

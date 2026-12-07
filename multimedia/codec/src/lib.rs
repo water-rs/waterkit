@@ -17,7 +17,9 @@
 //!
 //! ```ignore
 //! // Create decoder without wgpu device
-//! let mut decoder = Decoder::new(CodecType::H265, config, 1920, 1080)?;
+//! let mut decoder = Decoder::open(
+//!     DecoderConfig::new(CodecType::H265, 1920, 1080).codec_config(config),
+//! )?;
 //!
 //! // Decode returns a streaming iterator (no GPU allocation yet)
 //! let packet = DecodePacket::new(compressed_data, presentation_time);
@@ -101,7 +103,29 @@ pub use waterkit_video_core::CicpColor;
 
 use std::{time::Duration, vec::IntoIter};
 use thiserror::Error;
-use waterkit_video_core::VideoColorInfo;
+use waterkit_video_core::{
+    ColorPrimaries, ColorRange, MatrixCoefficients, TransferFunction, VideoColorInfo,
+};
+
+#[cfg(any(waterkit_hw_codec, waterkit_av1_software_encode))]
+pub(crate) const DEFAULT_FRAME_RATE: u32 = 30;
+
+#[cfg(any(
+    waterkit_hw_codec_android,
+    waterkit_hw_codec_windows,
+    waterkit_av1_software_encode
+))]
+pub(crate) fn default_frame_pts(frame_index: u64, fps: u32) -> Duration {
+    let fps = u128::from(fps.max(1));
+    let nanos = u128::from(frame_index).saturating_mul(1_000_000_000) / fps;
+    Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+}
+
+#[cfg(waterkit_hw_codec_windows)]
+pub(crate) fn default_frame_duration(fps: u32) -> Duration {
+    let fps = u64::from(fps.max(1));
+    Duration::from_nanos(1_000_000_000 / fps)
+}
 
 /// Codec error type.
 #[derive(Debug, Clone, Error)]
@@ -261,41 +285,71 @@ impl std::fmt::Debug for DecodeIntoStream {
     }
 }
 
-/// Streaming iterator over encoded packets.
-///
-/// Created by [`Encoder::encode_nv12`] or [`Encoder::encode_iosurface`]. Yields encoded data packets one at a time.
-pub struct EncodeStream {
-    inner: EncodeStreamInner,
+/// Configuration for opening a [`Decoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecoderConfig<'a> {
+    pub(crate) codec: CodecType,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) codec_config: Option<&'a [u8]>,
+    pub(crate) real_time: bool,
 }
 
-enum EncodeStreamInner {
-    /// Successful encode - yields the packet once.
-    Packet(Option<Vec<u8>>),
-    /// Encode error - yields the error once, then empty.
-    Error(Option<CodecError>),
-}
-
-impl Iterator for EncodeStream {
-    type Item = Result<Vec<u8>, CodecError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.inner {
-            EncodeStreamInner::Packet(packet) => packet.take().map(Ok),
-            EncodeStreamInner::Error(err) => err.take().map(Err),
+impl<'a> DecoderConfig<'a> {
+    /// Creates a decoder configuration for `codec` and coded `width` x `height` dimensions.
+    #[must_use]
+    pub const fn new(codec: CodecType, width: u32, height: u32) -> Self {
+        Self {
+            codec,
+            width,
+            height,
+            codec_config: None,
+            real_time: false,
         }
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match &self.inner {
-            EncodeStreamInner::Packet(Some(_)) | EncodeStreamInner::Error(Some(_)) => (1, Some(1)),
-            EncodeStreamInner::Packet(None) | EncodeStreamInner::Error(None) => (0, Some(0)),
-        }
+    /// Supplies codec-specific configuration bytes (`avcC` for H.264, `hvcC` for H.265).
+    #[must_use]
+    pub const fn codec_config(mut self, bytes: &'a [u8]) -> Self {
+        self.codec_config = Some(bytes);
+        self
     }
-}
 
-impl std::fmt::Debug for EncodeStream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EncodeStream").finish_non_exhaustive()
+    /// Requests real-time, hardware-prioritized decoding when `real_time` is `true`.
+    #[must_use]
+    pub const fn real_time(mut self, real_time: bool) -> Self {
+        self.real_time = real_time;
+        self
+    }
+
+    /// Returns the configured codec.
+    #[must_use]
+    pub const fn codec(&self) -> CodecType {
+        self.codec
+    }
+
+    /// Returns the coded frame width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Returns the coded frame height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns the configured codec-specific bytes (`avcC`/`hvcC`), if set.
+    #[must_use]
+    pub const fn config_bytes(&self) -> Option<&'a [u8]> {
+        self.codec_config
+    }
+
+    /// Returns whether real-time decoding was requested.
+    #[must_use]
+    pub const fn is_real_time(&self) -> bool {
+        self.real_time
     }
 }
 
@@ -327,58 +381,49 @@ impl std::fmt::Debug for Decoder {
 }
 
 impl Decoder {
-    /// Create a new decoder.
+    /// Open a video decoder with the given [`DecoderConfig`].
     ///
-    /// For H.264/H.265, `config` should be the codec configuration (avcC/hvcC atom).
-    /// For AV1, `config` can be `None`.
+    /// For H.264/H.265, [`DecoderConfig::codec_config`] should carry the `avcC`/`hvcC`
+    /// atom. For AV1, codec configuration is read from the bitstream and may be omitted.
     ///
     /// No GPU device is required - decoded frames can be converted to GPU textures
     /// later when the `gpu` feature is enabled.
     ///
     /// # Errors
     ///
-    /// Returns error if no suitable decoder is available.
-    pub fn new(
-        codec: CodecType,
-        config: Option<&[u8]>,
-        width: u32,
-        height: u32,
-    ) -> Result<Self, CodecError> {
+    /// Returns an error if no suitable decoder is available or initialization fails.
+    pub fn open(config: DecoderConfig<'_>) -> Result<Self, CodecError> {
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (config, width, height);
             let _ = DecoderInner::Unsupported;
             Err(CodecError::Unsupported(format!(
-                "{codec:?} decoding is not supported by waterkit-codec on WebAssembly"
+                "{:?} decoding is not supported by waterkit-codec on WebAssembly",
+                config.codec
             )))
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // With no hardware decoder backend these stay unused: the AV1
-            // software decoder reads dimensions from the bitstream itself.
-            #[cfg(not(waterkit_hw_codec))]
-            let _ = (config, width, height);
-
-            match codec {
+            match config.codec {
                 #[cfg(waterkit_hw_codec_apple)]
                 CodecType::H264 | CodecType::H265 => Ok(Self {
-                    inner: sys::apple::open_decoder(codec, config, width, height)?,
+                    inner: sys::apple::open_decoder(&config)?,
                 }),
 
                 #[cfg(waterkit_hw_codec_android)]
                 CodecType::H264 | CodecType::H265 => Ok(Self {
-                    inner: sys::android::open_decoder(codec, config, width, height)?,
+                    inner: sys::android::open_decoder(&config)?,
                 }),
 
                 #[cfg(waterkit_hw_codec_windows)]
                 CodecType::H264 | CodecType::H265 => Ok(Self {
-                    inner: sys::windows::open_decoder(codec, config, width, height)?,
+                    inner: sys::windows::open_decoder(&config)?,
                 }),
 
                 #[cfg(not(waterkit_hw_codec))]
                 CodecType::H264 | CodecType::H265 => Err(CodecError::Unsupported(format!(
-                    "{codec:?} hardware decoding not available on this platform"
+                    "{:?} hardware decoding not available on this platform",
+                    config.codec
                 ))),
 
                 #[cfg(waterkit_av1_software)]
@@ -736,21 +781,206 @@ fn copy_frames_to_buffer(
     Ok(infos)
 }
 
-/// How an [`Encoder`] trades compression efficiency for latency.
-///
-/// The profile is chosen at construction because software encoders bake
-/// their threading and speed preset into the context; it cannot be
-/// switched on the fly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EncoderProfile {
-    /// Compression-first encoding for offline jobs: balanced speed preset
-    /// and a modest thread count (rav1e preset 6 on four threads).
+/// Input pixel format submitted to an [`Encoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum InputPixelFormat {
+    /// 8-bit bi-planar 4:2:0 YUV (`NV12`).
     #[default]
-    Offline,
-    /// Latency-first encoding for live capture: the fastest settings each
-    /// backend offers (rav1e's maximum speed preset on every available
-    /// core; hardware encoders are already realtime).
+    Nv12,
+    /// 10-bit bi-planar 4:2:0 YUV in 16-bit little-endian lanes (`P010`).
+    P010,
+}
+
+/// Latency and rate-control profile for an [`Encoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum LatencyMode {
+    /// Compression-first encoding for offline jobs (balanced presets, non-realtime).
+    Quality,
+    /// Fast live capture and recording with periodic keyframes for seekable containers.
+    #[default]
     Realtime,
+    /// Interactive ultra-low-latency streaming with no frame reordering and endless GOP
+    /// unless [`EncoderConfig::keyframe_interval`] is explicitly configured.
+    LowLatency,
+}
+
+/// Configuration for opening an [`Encoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderConfig {
+    pub(crate) codec: CodecType,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixel_format: InputPixelFormat,
+    pub(crate) color: VideoColorInfo,
+    pub(crate) latency_mode: LatencyMode,
+    pub(crate) bitrate: Option<u64>,
+    pub(crate) frame_rate: Option<u32>,
+    pub(crate) keyframe_interval: Option<u32>,
+    pub(crate) enable_ltr: bool,
+}
+
+impl EncoderConfig {
+    /// Creates an encoder configuration with default [`InputPixelFormat::Nv12`],
+    /// [`LatencyMode::Realtime`], and BT.709 limited-range SDR colorimetry.
+    #[must_use]
+    pub const fn new(codec: CodecType, width: u32, height: u32) -> Self {
+        Self {
+            codec,
+            width,
+            height,
+            pixel_format: InputPixelFormat::Nv12,
+            color: VideoColorInfo {
+                matrix: MatrixCoefficients::Bt709,
+                primaries: ColorPrimaries::Bt709,
+                transfer: TransferFunction::Sdr,
+                range: ColorRange::Limited,
+                content_light_level: None,
+                dolby_vision: false,
+            },
+            latency_mode: LatencyMode::Realtime,
+            bitrate: None,
+            frame_rate: None,
+            keyframe_interval: None,
+            enable_ltr: false,
+        }
+    }
+
+    /// Selects the input pixel format expected by the encoder.
+    #[must_use]
+    pub const fn pixel_format(mut self, format: InputPixelFormat) -> Self {
+        self.pixel_format = format;
+        self
+    }
+
+    /// Sets the colorimetry signaled on the encoded bitstream and expected on input frames.
+    #[must_use]
+    pub const fn color(mut self, color: VideoColorInfo) -> Self {
+        self.color = color;
+        self
+    }
+
+    /// Sets the latency and rate-control mode.
+    #[must_use]
+    pub const fn latency_mode(mut self, mode: LatencyMode) -> Self {
+        self.latency_mode = mode;
+        self
+    }
+
+    /// Sets the target average bitrate in bits per second.
+    #[must_use]
+    pub const fn bitrate(mut self, bits_per_second: u64) -> Self {
+        self.bitrate = Some(bits_per_second);
+        self
+    }
+
+    /// Sets the expected input frame rate in frames per second.
+    #[must_use]
+    pub const fn frame_rate(mut self, fps: u32) -> Self {
+        self.frame_rate = Some(fps);
+        self
+    }
+
+    /// Sets the maximum interval between keyframes in frames.
+    #[must_use]
+    pub const fn keyframe_interval(mut self, frames: u32) -> Self {
+        self.keyframe_interval = Some(frames);
+        self
+    }
+
+    /// Enables long-term reference (LTR) frames when supported by the backend.
+    #[must_use]
+    pub const fn enable_ltr(mut self, enable: bool) -> Self {
+        self.enable_ltr = enable;
+        self
+    }
+
+    /// Returns the configured codec.
+    #[must_use]
+    pub const fn codec(&self) -> CodecType {
+        self.codec
+    }
+
+    /// Returns the coded frame width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Returns the coded frame height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns the configured input pixel format.
+    #[must_use]
+    pub const fn input_pixel_format(&self) -> InputPixelFormat {
+        self.pixel_format
+    }
+
+    /// Returns the configured input and output colorimetry.
+    #[must_use]
+    pub const fn color_info(&self) -> VideoColorInfo {
+        self.color
+    }
+
+    /// Returns the configured latency mode.
+    #[must_use]
+    pub const fn latency(&self) -> LatencyMode {
+        self.latency_mode
+    }
+
+    /// Returns the configured target average bitrate in bits per second, if set.
+    #[must_use]
+    pub const fn target_bitrate(&self) -> Option<u64> {
+        self.bitrate
+    }
+
+    /// Returns the configured expected frame rate in frames per second, if set.
+    #[must_use]
+    pub const fn target_frame_rate(&self) -> Option<u32> {
+        self.frame_rate
+    }
+
+    /// Returns the configured maximum keyframe interval in frames, if set.
+    #[must_use]
+    pub const fn max_keyframe_interval(&self) -> Option<u32> {
+        self.keyframe_interval
+    }
+
+    /// Returns whether long-term reference frames were requested.
+    #[must_use]
+    pub const fn ltr_enabled(&self) -> bool {
+        self.enable_ltr
+    }
+}
+
+/// Per-frame options submitted with an input frame to [`Encoder`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncodeFrameOptions {
+    /// Presentation timestamp for this frame, or `None` to synthesize one from
+    /// the frame counter and configured frame rate (defaulting to 30 fps).
+    pub pts: Option<Duration>,
+    /// Frame duration, or `None` to synthesize one from the configured frame rate
+    /// (defaulting to 30 fps).
+    pub duration: Option<Duration>,
+    /// Requests that this frame be encoded as an immediate keyframe (sync sample).
+    pub force_keyframe: bool,
+}
+
+/// One encoded video access unit produced by [`Encoder`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedPacket {
+    /// Compressed bitstream bytes for this access unit.
+    pub data: Vec<u8>,
+    /// Whether this access unit is a random-access keyframe (sync sample).
+    pub is_keyframe: bool,
+    /// Presentation timestamp of this access unit.
+    pub pts: Duration,
+    /// Decode timestamp of this access unit.
+    pub dts: Duration,
 }
 
 /// Unified video encoder with automatic hardware/software selection.
@@ -778,65 +1008,78 @@ impl std::fmt::Debug for Encoder {
 }
 
 impl Encoder {
-    /// Create a new encoder tuned for `profile` and signal `color` on its output.
-    ///
-    /// `color` must describe the colorimetry of the NV12 samples passed to
-    /// [`Self::encode_nv12`].
+    /// Open a video encoder with the given [`EncoderConfig`].
     ///
     /// # Errors
     ///
-    /// Returns error if no suitable encoder is available.
-    pub fn new(
-        codec: CodecType,
-        width: u32,
-        height: u32,
-        profile: EncoderProfile,
-        color: VideoColorInfo,
-    ) -> Result<Self, CodecError> {
+    /// Returns [`CodecError::InitializationFailed`] for invalid configuration values or
+    /// platform initialization failure, or [`CodecError::Unsupported`] if the requested
+    /// codec, pixel format, or feature is unavailable on this platform.
+    pub fn open(config: EncoderConfig) -> Result<Self, CodecError> {
+        if config.width == 0 || config.height == 0 {
+            return Err(CodecError::InitializationFailed(
+                "encoder width and height must be non-zero".into(),
+            ));
+        }
+        if config.bitrate == Some(0) {
+            return Err(CodecError::InitializationFailed(
+                "encoder bitrate must be non-zero".into(),
+            ));
+        }
+        if config.frame_rate == Some(0) {
+            return Err(CodecError::InitializationFailed(
+                "encoder frame_rate must be non-zero".into(),
+            ));
+        }
+        if config.keyframe_interval == Some(0) {
+            return Err(CodecError::InitializationFailed(
+                "encoder keyframe_interval must be non-zero".into(),
+            ));
+        }
+
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (width, height, profile, color);
             let _ = EncoderInner::Unsupported;
             Err(CodecError::Unsupported(format!(
-                "{codec:?} encoding is not supported by waterkit-codec on WebAssembly"
+                "{:?} encoding is not supported by waterkit-codec on WebAssembly",
+                config.codec
             )))
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            #[cfg(not(any(waterkit_hw_codec, waterkit_av1_software_encode)))]
-            let _ = (width, height, color);
-            #[cfg(not(waterkit_av1_software_encode))]
-            let _ = profile;
-            match codec {
+            if config.pixel_format == InputPixelFormat::P010 && config.codec != CodecType::H265 {
+                return Err(CodecError::Unsupported(format!(
+                    "10-bit P010 hardware encoding requires H.265, not {:?}",
+                    config.codec
+                )));
+            }
+
+            match config.codec {
                 #[cfg(waterkit_hw_codec_apple)]
                 CodecType::H264 | CodecType::H265 => Ok(Self {
-                    inner: sys::apple::open_encoder(codec, width, height, color)?,
+                    inner: sys::apple::open_encoder(&config)?,
                 }),
 
                 #[cfg(waterkit_hw_codec_android)]
                 CodecType::H264 | CodecType::H265 => Ok(Self {
-                    inner: sys::android::open_encoder(codec, width, height, color)?,
+                    inner: sys::android::open_encoder(&config)?,
                 }),
 
                 #[cfg(waterkit_hw_codec_windows)]
                 CodecType::H264 | CodecType::H265 => Ok(Self {
-                    inner: sys::windows::open_encoder(codec, width, height, color)?,
+                    inner: sys::windows::open_encoder(&config)?,
                 }),
 
                 #[cfg(not(waterkit_hw_codec))]
                 CodecType::H264 | CodecType::H265 => Err(CodecError::Unsupported(format!(
-                    "{codec:?} hardware encoding not available on this platform"
+                    "{:?} hardware encoding not available on this platform",
+                    config.codec
                 ))),
 
                 #[cfg(waterkit_av1_software_encode)]
                 CodecType::Av1 => Ok(Self {
-                    inner: EncoderInner::Av1(Box::new(software::av1::Av1Encoder::new(
-                        width as usize,
-                        height as usize,
-                        profile,
-                        color,
-                    )?)),
+                    inner: EncoderInner::Av1(Box::new(software::av1::Av1Encoder::new(&config)?)),
                 }),
 
                 #[cfg(not(waterkit_av1_software_encode))]
@@ -847,103 +1090,110 @@ impl Encoder {
         }
     }
 
-    /// Create a new 10-bit P010 hardware encoder for HDR/wide-gamut HEVC output.
-    ///
-    /// `color` must describe the colorimetry of the P010 samples passed to
-    /// [`Self::encode_p010`]. Fails fast with [`CodecError::Unsupported`] when
-    /// `codec` is not [`CodecType::H265`] or the platform lacks 10-bit P010
-    /// hardware encoding.
+    /// Dynamically updates the target average bitrate in bits per second without
+    /// recreating the encoder session.
     ///
     /// # Errors
     ///
-    /// Returns error if no 10-bit P010 hardware encoder is available.
-    pub fn new_p010(
-        codec: CodecType,
-        width: u32,
-        height: u32,
-        profile: EncoderProfile,
-        color: VideoColorInfo,
-    ) -> Result<Self, CodecError> {
-        let _ = profile;
-        #[cfg(not(any(waterkit_hw_codec_apple, waterkit_hw_codec_windows)))]
-        let _ = (width, height, color);
+    /// Returns [`CodecError::Unsupported`] on backends that do not support live bitrate
+    /// updates, or [`CodecError::EncodingFailed`] if the bitrate is zero or rejected.
+    pub fn set_bitrate(&mut self, bits_per_second: u64) -> Result<(), CodecError> {
+        if bits_per_second == 0 {
+            return Err(CodecError::EncodingFailed(
+                "encoder bitrate must be non-zero".into(),
+            ));
+        }
 
-        match codec {
-            #[cfg(waterkit_hw_codec_apple)]
-            CodecType::H265 => Ok(Self {
-                inner: sys::apple::open_p010_encoder(codec, width, height, color)?,
-            }),
+        #[cfg(not(any(
+            target_arch = "wasm32",
+            waterkit_hw_codec,
+            waterkit_av1_software_encode
+        )))]
+        let _ = bits_per_second;
 
-            #[cfg(waterkit_hw_codec_windows)]
-            CodecType::H265 => Ok(Self {
-                inner: sys::windows::open_p010_encoder(codec, width, height, color)?,
-            }),
-
-            #[cfg(not(any(waterkit_hw_codec_apple, waterkit_hw_codec_windows)))]
-            CodecType::H265 => Err(CodecError::Unsupported(
-                "10-bit P010 H.265 hardware encoding is not available on this platform".into(),
-            )),
-
-            CodecType::H264 | CodecType::Av1 => Err(CodecError::Unsupported(format!(
-                "10-bit P010 hardware encoding requires H.265, not {codec:?}"
+        match self.inner {
+            #[cfg(target_arch = "wasm32")]
+            EncoderInner::Unsupported => Err(CodecError::Unsupported(String::from(
+                "video encoding is not supported by waterkit-codec on WebAssembly",
             ))),
+            #[cfg(waterkit_hw_codec_apple)]
+            EncoderInner::Apple(ref enc) => enc.set_bitrate(bits_per_second),
+            #[cfg(waterkit_hw_codec_android)]
+            EncoderInner::Android(ref enc) => enc.set_bitrate(bits_per_second),
+            #[cfg(waterkit_hw_codec_windows)]
+            EncoderInner::Windows(ref enc) => enc.set_bitrate(bits_per_second),
+            #[cfg(waterkit_av1_software_encode)]
+            EncoderInner::Av1(_) => Err(CodecError::Unsupported(
+                "dynamic bitrate change is not supported by the AV1 encoder".into(),
+            )),
         }
     }
 
-    /// Encode a frame from NV12 data.
+    /// Encode a frame from tightly packed 8-bit NV12 data.
     ///
-    /// Returns a streaming iterator yielding encoded packets.
-    pub fn encode_nv12(&mut self, data: &[u8]) -> EncodeStream {
-        let result = self.encode_nv12_inner(data);
-        match result {
-            Ok(packet) => EncodeStream {
-                inner: EncodeStreamInner::Packet(Some(packet)),
-            },
-            Err(e) => EncodeStream {
-                inner: EncodeStreamInner::Error(Some(e)),
-            },
-        }
-    }
-
-    /// Encode a frame from 10-bit P010 data (`width * height * 2` bytes Y plane
-    /// followed by `width * (height / 2) * 2` bytes interleaved UV plane,
-    /// little-endian 16-bit elements with 10-bit codes in the high bits).
+    /// # Errors
     ///
-    /// Returns a streaming iterator yielding encoded packets.
-    pub fn encode_p010(&mut self, data: &[u8]) -> EncodeStream {
-        let result = self.encode_p010_inner(data);
-        match result {
-            Ok(packet) => EncodeStream {
-                inner: EncodeStreamInner::Packet(Some(packet)),
-            },
-            Err(e) => EncodeStream {
-                inner: EncodeStreamInner::Error(Some(e)),
-            },
+    /// Returns [`CodecError::EncodingFailed`] if the buffer size or configured pixel format
+    /// does not match, or if encoding fails.
+    pub fn encode_nv12(
+        &mut self,
+        data: &[u8],
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
+        #[cfg(not(any(
+            target_arch = "wasm32",
+            waterkit_hw_codec,
+            waterkit_av1_software_encode
+        )))]
+        let _ = (data, opts);
+
+        match self.inner {
+            #[cfg(target_arch = "wasm32")]
+            EncoderInner::Unsupported => {
+                let _ = (data, opts);
+                Err(CodecError::Unsupported(String::from(
+                    "video encoding is not supported by waterkit-codec on WebAssembly",
+                )))
+            }
+            #[cfg(waterkit_hw_codec_apple)]
+            EncoderInner::Apple(ref mut enc) => enc.encode_nv12(data, opts),
+            #[cfg(waterkit_hw_codec_android)]
+            EncoderInner::Android(ref mut enc) => enc.encode_nv12(data, opts),
+            #[cfg(waterkit_hw_codec_windows)]
+            EncoderInner::Windows(ref mut enc) => enc.encode_nv12(data, opts),
+            #[cfg(waterkit_av1_software_encode)]
+            EncoderInner::Av1(ref mut enc) => enc.encode_nv12(data, opts),
         }
     }
 
-    #[cfg(not(any(waterkit_hw_codec_apple, waterkit_hw_codec_windows)))]
-    #[allow(
-        clippy::missing_const_for_fn,
-        clippy::unused_self,
-        reason = "only the non-P010 builds reduce to an unsupported error"
-    )]
-    fn encode_p010_inner(&self, data: &[u8]) -> Result<Vec<u8>, CodecError> {
-        let _ = data;
-        Err(CodecError::Unsupported(String::from(
-            "10-bit P010 hardware encoding is not available on this platform",
-        )))
-    }
+    /// Encode a frame from tightly packed 10-bit P010 data (`width * height * 2` bytes Y plane
+    /// followed by `width * (height / 2) * 2` bytes interleaved UV plane, little-endian
+    /// 16-bit elements with 10-bit codes in the high bits).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError::Unsupported`] on backends without P010 support, or
+    /// [`CodecError::EncodingFailed`] if the buffer size or configured pixel format does
+    /// not match, or if encoding fails.
+    pub fn encode_p010(
+        &mut self,
+        data: &[u8],
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
+        #[cfg(not(any(waterkit_hw_codec_apple, waterkit_hw_codec_windows)))]
+        {
+            let _ = (data, opts);
+            Err(CodecError::Unsupported(String::from(
+                "10-bit P010 hardware encoding is not available on this platform",
+            )))
+        }
 
-    #[cfg(any(waterkit_hw_codec_apple, waterkit_hw_codec_windows))]
-    fn encode_p010_inner(&mut self, data: &[u8]) -> Result<Vec<u8>, CodecError> {
+        #[cfg(any(waterkit_hw_codec_apple, waterkit_hw_codec_windows))]
         match self.inner {
             #[cfg(waterkit_hw_codec_apple)]
-            EncoderInner::Apple(ref mut enc) => enc.encode_p010(data),
-
+            EncoderInner::Apple(ref mut enc) => enc.encode_p010(data, opts),
             #[cfg(waterkit_hw_codec_windows)]
-            EncoderInner::Windows(ref mut enc) => enc.encode_p010(data),
-
+            EncoderInner::Windows(ref mut enc) => enc.encode_p010(data, opts),
             #[cfg(waterkit_av1_software_encode)]
             EncoderInner::Av1(_) => Err(CodecError::Unsupported(
                 "10-bit P010 encoding is not supported by the AV1 encoder".into(),
@@ -951,80 +1201,73 @@ impl Encoder {
         }
     }
 
-    #[cfg(not(any(waterkit_hw_codec, waterkit_av1_software_encode)))]
-    fn encode_nv12_inner(&self, data: &[u8]) -> Result<Vec<u8>, CodecError> {
-        let _ = data;
+    /// Encode directly from a Core Video `CVPixelBuffer` (zero-copy, Apple only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError::Unsupported`] for software encoders, or
+    /// [`CodecError::EncodingFailed`] if `VideoToolbox` fails to encode the buffer.
+    #[cfg(waterkit_hw_codec_apple)]
+    pub fn encode_pixel_buffer(
+        &mut self,
+        buffer: &objc2_core_video::CVPixelBuffer,
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
         match self.inner {
-            #[cfg(target_arch = "wasm32")]
-            EncoderInner::Unsupported => Err(CodecError::Unsupported(String::from(
-                "video encoding is not supported by waterkit-codec on WebAssembly",
-            ))),
-        }
-    }
-
-    #[cfg(any(waterkit_hw_codec, waterkit_av1_software_encode))]
-    fn encode_nv12_inner(&mut self, data: &[u8]) -> Result<Vec<u8>, CodecError> {
-        match self.inner {
-            #[cfg(waterkit_hw_codec_apple)]
-            EncoderInner::Apple(ref mut enc) => enc.encode_nv12(data),
-
-            #[cfg(waterkit_hw_codec_android)]
-            EncoderInner::Android(ref mut enc) => enc.encode_nv12(data),
-
-            #[cfg(waterkit_hw_codec_windows)]
-            EncoderInner::Windows(ref mut enc) => enc.encode_nv12(data),
-
+            EncoderInner::Apple(ref mut enc) => enc.encode_pixel_buffer(buffer, opts),
             #[cfg(waterkit_av1_software_encode)]
-            EncoderInner::Av1(ref mut enc) => enc.encode_nv12(data),
+            EncoderInner::Av1(_) => Err(CodecError::Unsupported(
+                "CVPixelBuffer encoding is not supported for AV1".into(),
+            )),
         }
     }
 
     /// Encode directly from an `IOSurface` (zero-copy, Apple only).
     ///
-    /// Returns a streaming iterator yielding encoded packets.
+    /// # Errors
+    ///
+    /// Returns [`CodecError::Unsupported`] for software encoders, or
+    /// [`CodecError::EncodingFailed`] if wrapping or encoding the surface fails.
     #[cfg(waterkit_hw_codec_apple)]
-    pub fn encode_iosurface(&mut self, iosurface_ptr: u64) -> EncodeStream {
-        let result = self.encode_iosurface_inner(iosurface_ptr);
-        match result {
-            Ok(packet) => EncodeStream {
-                inner: EncodeStreamInner::Packet(Some(packet)),
-            },
-            Err(e) => EncodeStream {
-                inner: EncodeStreamInner::Error(Some(e)),
-            },
+    pub fn encode_io_surface(
+        &mut self,
+        surface: &objc2_io_surface::IOSurfaceRef,
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
+        match self.inner {
+            EncoderInner::Apple(ref mut enc) => enc.encode_io_surface(surface, opts),
+            #[cfg(waterkit_av1_software_encode)]
+            EncoderInner::Av1(_) => Err(CodecError::Unsupported(
+                "IOSurface encoding is not supported for AV1".into(),
+            )),
         }
     }
 
-    /// Drain frames the encoder still holds after the last `encode_nv12`.
-    ///
-    /// Most hardware backends in this crate emit bitstream synchronously per
-    /// `encode_nv12` call, so flushing them yields no packets. The Media
-    /// Foundation encoder buffers frames for lookahead and only emits its
-    /// tail here, and the software AV1 encoder queues input internally and
-    /// emits the held frames here as well; each returned packet is one
-    /// encoded frame.
+    /// Drain frames the encoder still holds after the last submitted frame.
     ///
     /// # Errors
-    /// Returns [`CodecError::EncodingFailed`] when the drain fails.
+    ///
+    /// Returns [`CodecError::EncodingFailed`] when draining fails.
     #[cfg_attr(
         not(any(
-            waterkit_av1_software_encode,
+            waterkit_hw_codec_apple,
             waterkit_hw_codec_windows,
+            waterkit_av1_software_encode,
             target_arch = "wasm32"
         )),
         expect(
             clippy::missing_const_for_fn,
-            reason = "only the software AV1, Windows and wasm32 arms are non-const; the other hardware-only builds reduce to `Ok(Vec::new())`"
+            reason = "only Apple, Windows, software AV1 and wasm32 arms are non-const; Android reduces to `Ok(Vec::new())`"
         )
     )]
-    pub fn flush(&mut self) -> Result<Vec<Vec<u8>>, CodecError> {
+    pub fn flush(&mut self) -> Result<Vec<EncodedPacket>, CodecError> {
         match self.inner {
             #[cfg(target_arch = "wasm32")]
             EncoderInner::Unsupported => Err(CodecError::Unsupported(String::from(
                 "video encoding is not supported by waterkit-codec on WebAssembly",
             ))),
             #[cfg(waterkit_hw_codec_apple)]
-            EncoderInner::Apple(_) => Ok(Vec::new()),
+            EncoderInner::Apple(ref mut enc) => enc.flush(),
             #[cfg(waterkit_hw_codec_android)]
             EncoderInner::Android(_) => Ok(Vec::new()),
             #[cfg(waterkit_hw_codec_windows)]
@@ -1034,18 +1277,7 @@ impl Encoder {
         }
     }
 
-    #[cfg(waterkit_hw_codec_apple)]
-    fn encode_iosurface_inner(&mut self, iosurface_ptr: u64) -> Result<Vec<u8>, CodecError> {
-        match self.inner {
-            EncoderInner::Apple(ref mut enc) => enc.encode_iosurface(iosurface_ptr),
-            #[cfg(waterkit_av1_software_encode)]
-            EncoderInner::Av1(_) => Err(CodecError::Unsupported(
-                "IOSurface encoding not supported for AV1".into(),
-            )),
-        }
-    }
-
-    /// Get codec configuration data (avcC/hvcC atom) if available.
+    /// Get codec configuration data (`avcC`/`hvcC`/`av1C` atom) if available.
     #[must_use]
     #[allow(
         clippy::missing_const_for_fn,
@@ -1067,5 +1299,58 @@ impl Encoder {
             #[cfg(waterkit_av1_software_encode)]
             EncoderInner::Av1(ref enc) => Some(enc.codec_config()),
         }
+    }
+}
+
+#[cfg(test)]
+mod config_api_tests {
+    use super::{CodecType, DecoderConfig, Encoder, EncoderConfig, InputPixelFormat, LatencyMode};
+    use waterkit_video_core::VideoColorInfo;
+
+    #[test]
+    fn encoder_and_decoder_config_builders_and_getters() {
+        let enc = EncoderConfig::new(CodecType::H265, 1920, 1080)
+            .pixel_format(InputPixelFormat::P010)
+            .color(VideoColorInfo::default())
+            .latency_mode(LatencyMode::LowLatency)
+            .bitrate(8_000_000)
+            .frame_rate(60)
+            .keyframe_interval(120)
+            .enable_ltr(true);
+
+        assert_eq!(enc.codec(), CodecType::H265);
+        assert_eq!(enc.width(), 1920);
+        assert_eq!(enc.height(), 1080);
+        assert_eq!(enc.input_pixel_format(), InputPixelFormat::P010);
+        assert_eq!(enc.color_info(), VideoColorInfo::default());
+        assert_eq!(enc.latency(), LatencyMode::LowLatency);
+        assert_eq!(enc.target_bitrate(), Some(8_000_000));
+        assert_eq!(enc.target_frame_rate(), Some(60));
+        assert_eq!(enc.max_keyframe_interval(), Some(120));
+        assert!(enc.ltr_enabled());
+
+        let bytes = [1u8, 2, 3];
+        let dec = DecoderConfig::new(CodecType::H264, 1280, 720)
+            .codec_config(&bytes)
+            .real_time(true);
+        assert_eq!(dec.codec(), CodecType::H264);
+        assert_eq!(dec.width(), 1280);
+        assert_eq!(dec.height(), 720);
+        assert_eq!(dec.config_bytes(), Some(bytes.as_slice()));
+        assert!(dec.is_real_time());
+    }
+
+    #[test]
+    fn encoder_open_rejects_zero_parameters() {
+        assert!(Encoder::open(EncoderConfig::new(CodecType::H265, 0, 1080)).is_err());
+        assert!(Encoder::open(EncoderConfig::new(CodecType::H265, 1920, 0)).is_err());
+        assert!(Encoder::open(EncoderConfig::new(CodecType::H265, 320, 240).bitrate(0)).is_err());
+        assert!(
+            Encoder::open(EncoderConfig::new(CodecType::H265, 320, 240).frame_rate(0)).is_err()
+        );
+        assert!(
+            Encoder::open(EncoderConfig::new(CodecType::H265, 320, 240).keyframe_interval(0))
+                .is_err()
+        );
     }
 }

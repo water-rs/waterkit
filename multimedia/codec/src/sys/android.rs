@@ -1,8 +1,9 @@
 //! Android `MediaCodec` hardware encoding and decoding.
 
 use crate::{
-    CodecError, DecodePacket, DecodedPixelLayout, bitstream::NalStreamConverter,
-    config::decoded_pixel_layout,
+    CodecError, DEFAULT_FRAME_RATE, DecodePacket, DecodedPixelLayout, DecoderConfig,
+    EncodeFrameOptions, EncodedPacket, EncoderConfig, InputPixelFormat, LatencyMode,
+    bitstream::NalStreamConverter, config::decoded_pixel_layout,
 };
 use ndk::media::media_codec::{MediaCodec, MediaCodecDirection};
 use ndk::media::media_format::MediaFormat;
@@ -25,6 +26,8 @@ const COLOR_TRANSFER_ST2084: i32 = 6;
 const COLOR_TRANSFER_HLG: i32 = 7;
 const COLOR_RANGE_FULL: i32 = 1;
 const COLOR_RANGE_LIMITED: i32 = 2;
+const BUFFER_FLAG_KEY_FRAME: u32 = 1;
+const BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
 const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
 const CODEC_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
 const CODEC_OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -101,20 +104,18 @@ impl fmt::Debug for AndroidFrame {
 }
 
 impl AndroidDecoder {
-    /// Create a new Android hardware decoder.
-    ///
-    /// # Arguments
-    /// * `codec` - The codec type (H264 or H265)
-    /// * `config` - Codec configuration data (avcC for H264, hvcC for H265). Can be None.
-    /// * `width` - Video width in pixels
-    /// * `height` - Video height in pixels
+    /// Create a new Android hardware decoder from [`DecoderConfig`].
     #[allow(clippy::cast_possible_wrap)] // Video dimensions won't exceed i32::MAX
-    pub fn new(
-        codec_type: CodecType,
-        config: Option<&[u8]>,
-        width: u32,
-        height: u32,
-    ) -> Result<Self, CodecError> {
+    pub fn open(config: &DecoderConfig<'_>) -> Result<Self, CodecError> {
+        let codec_type = match config.codec {
+            crate::CodecType::H264 => CodecType::H264,
+            crate::CodecType::H265 => CodecType::H265,
+            crate::CodecType::Av1 => {
+                return Err(CodecError::Unsupported(
+                    "AV1 is not handled by Android MediaCodec decoder".into(),
+                ));
+            }
+        };
         let mime_type = codec_type.mime_type();
 
         // Create MediaCodec decoder
@@ -124,16 +125,21 @@ impl AndroidDecoder {
         // Create format with dimensions
         let mut format = MediaFormat::new();
         format.set_str("mime", mime_type);
-        format.set_i32("width", width as i32);
-        format.set_i32("height", height as i32);
-        let output_layout = decoded_pixel_layout(codec_type == CodecType::H265, config)?;
+        format.set_i32("width", config.width as i32);
+        format.set_i32("height", config.height as i32);
+        if config.real_time {
+            format.set_i32("priority", 0);
+        }
+        let output_layout =
+            decoded_pixel_layout(codec_type == CodecType::H265, config.codec_config)?;
         let color_format = match output_layout {
             DecodedPixelLayout::Nv12 => COLOR_FORMAT_YUV420_SEMIPLANAR,
             DecodedPixelLayout::P010 => COLOR_FORMAT_YUV_P010,
         };
         format.set_i32("color-format", color_format);
 
-        let input_bitstream = NalStreamConverter::new(codec_type == CodecType::H265, config)?;
+        let input_bitstream =
+            NalStreamConverter::new(codec_type == CodecType::H265, config.codec_config)?;
         let (primary_csd, secondary_csd) = input_bitstream.codec_specific_data();
         if let Some(primary_csd) = primary_csd {
             format.set_buffer("csd-0", primary_csd);
@@ -159,8 +165,8 @@ impl AndroidDecoder {
         Ok(Self {
             codec,
             codec_type,
-            width,
-            height,
+            width: config.width,
+            height: config.height,
             output_layout,
             input_bitstream,
             last_presentation_time_us: 0,
@@ -479,8 +485,10 @@ pub struct AndroidEncoder {
     codec_type: CodecType,
     width: u32,
     height: u32,
-    frame_count: i64,
+    frame_count: u64,
+    frame_rate: u32,
     codec_config: Option<Vec<u8>>,
+    timestamps: MicrosecondTimestamps,
 }
 
 impl fmt::Debug for AndroidEncoder {
@@ -501,16 +509,44 @@ unsafe impl Send for AndroidEncoder {}
 unsafe impl Sync for AndroidEncoder {}
 
 impl AndroidEncoder {
-    /// Create a new Android hardware encoder.
+    /// Create a new Android hardware encoder from [`EncoderConfig`].
     #[allow(clippy::cast_possible_wrap)] // Video dimensions won't exceed i32::MAX
-    pub fn new(
-        codec_type: CodecType,
-        width: u32,
-        height: u32,
-        color: VideoColorInfo,
-    ) -> Result<Self, CodecError> {
-        let color_format = media_color_format(color)?;
+    pub fn open(config: &EncoderConfig) -> Result<Self, CodecError> {
+        if config.pixel_format != InputPixelFormat::Nv12 {
+            return Err(CodecError::Unsupported(
+                "10-bit P010 hardware encoding is not supported on Android MediaCodec".into(),
+            ));
+        }
+        if config.enable_ltr {
+            return Err(CodecError::Unsupported(
+                "long-term reference frames are not supported on Android MediaCodec".into(),
+            ));
+        }
+        let codec_type = match config.codec {
+            crate::CodecType::H264 => CodecType::H264,
+            crate::CodecType::H265 => CodecType::H265,
+            crate::CodecType::Av1 => {
+                return Err(CodecError::Unsupported(
+                    "AV1 is not handled by Android MediaCodec encoder".into(),
+                ));
+            }
+        };
+        let color_format = media_color_format(config.color)?;
         let mime_type = codec_type.mime_type();
+        let frame_rate = config.frame_rate.unwrap_or(DEFAULT_FRAME_RATE);
+        let bitrate = i32::try_from(config.bitrate.unwrap_or(4_000_000)).map_err(|_| {
+            CodecError::InitializationFailed("Android MediaCodec bitrate exceeds i32".into())
+        })?;
+        let i_frame_interval = match config.keyframe_interval {
+            Some(1) => 0,
+            Some(frames) => i32::try_from(frames.div_ceil(frame_rate).max(1)).map_err(|_| {
+                CodecError::InitializationFailed(
+                    "Android MediaCodec i-frame-interval exceeds i32".into(),
+                )
+            })?,
+            None if config.latency_mode == LatencyMode::LowLatency => -1,
+            None => 1,
+        };
 
         // Create MediaCodec encoder
         let codec = MediaCodec::from_encoder_type(mime_type)
@@ -519,15 +555,24 @@ impl AndroidEncoder {
         // Create format
         let mut format = MediaFormat::new();
         format.set_str("mime", mime_type);
-        format.set_i32("width", width as i32);
-        format.set_i32("height", height as i32);
-        format.set_i32("color-format", 0x15); // COLOR_FormatYUV420SemiPlanar (NV12)
-        format.set_i32("bitrate", 4_000_000); // 4 Mbps
-        format.set_i32("frame-rate", 30);
-        format.set_i32("i-frame-interval", 1); // Keyframe every 1 second
+        format.set_i32("width", config.width as i32);
+        format.set_i32("height", config.height as i32);
+        format.set_i32("color-format", COLOR_FORMAT_YUV420_SEMIPLANAR);
+        format.set_i32("bitrate", bitrate);
+        format.set_i32("frame-rate", frame_rate as i32);
+        format.set_i32("i-frame-interval", i_frame_interval);
         format.set_i32("color-standard", color_format.standard);
         format.set_i32("color-transfer", color_format.transfer);
         format.set_i32("color-range", color_format.range);
+        if matches!(
+            config.latency_mode,
+            LatencyMode::Realtime | LatencyMode::LowLatency
+        ) {
+            format.set_i32("priority", 0);
+        }
+        if config.latency_mode == LatencyMode::LowLatency {
+            format.set_i32("latency", 1);
+        }
 
         // Configure the codec
         codec
@@ -542,17 +587,35 @@ impl AndroidEncoder {
         Ok(Self {
             codec,
             codec_type,
-            width,
-            height,
+            width: config.width,
+            height: config.height,
             frame_count: 0,
+            frame_rate,
             codec_config: None,
+            timestamps: MicrosecondTimestamps::new(),
         })
+    }
+
+    /// Dynamically updates target bitrate without recreating the session.
+    pub fn set_bitrate(&self, bits_per_second: u64) -> Result<(), CodecError> {
+        let bitrate = i32::try_from(bits_per_second).map_err(|_| {
+            CodecError::EncodingFailed("Android MediaCodec bitrate exceeds i32".into())
+        })?;
+        let mut params = MediaFormat::new();
+        params.set_i32("video-bitrate", bitrate);
+        self.codec
+            .set_parameters(params)
+            .map_err(|e| CodecError::EncodingFailed(format!("set_parameters video-bitrate: {e}")))
     }
 
     /// Encode NV12 data to compressed video.
     #[allow(clippy::similar_names)] // y_size, uv_size are intentionally similar
     #[allow(clippy::cast_sign_loss)] // MediaCodec API uses signed integers
-    pub fn encode_nv12(&mut self, nv12: &[u8]) -> Result<Vec<u8>, CodecError> {
+    pub fn encode_nv12(
+        &mut self,
+        nv12: &[u8],
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
         use ndk::media::media_codec::{DequeuedInputBufferResult, DequeuedOutputBufferInfoResult};
 
         let y_size = (self.width * self.height) as usize;
@@ -567,6 +630,14 @@ impl AndroidEncoder {
                 self.width,
                 self.height
             )));
+        }
+
+        if opts.force_keyframe {
+            let mut params = MediaFormat::new();
+            params.set_i32("request-sync", 0);
+            self.codec.set_parameters(params).map_err(|e| {
+                CodecError::EncodingFailed(format!("set_parameters request-sync: {e}"))
+            })?;
         }
 
         // Get input buffer
@@ -592,21 +663,22 @@ impl AndroidEncoder {
         }
 
         // Queue input buffer with timestamp
-        let presentation_time_us = self.frame_count * 33333; // ~30fps
+        let pts = opts
+            .pts
+            .unwrap_or_else(|| crate::default_frame_pts(self.frame_count, self.frame_rate));
         self.frame_count += 1;
+        let presentation_time_us = self
+            .timestamps
+            .submit(pts)
+            .map_err(|error| CodecError::EncodingFailed(error.to_string()))?
+            .cast_unsigned();
 
         self.codec
-            .queue_input_buffer(
-                input_buffer,
-                0,
-                expected_size,
-                presentation_time_us as u64,
-                0,
-            )
+            .queue_input_buffer(input_buffer, 0, expected_size, presentation_time_us, 0)
             .map_err(|e| CodecError::EncodingFailed(format!("queue_input_buffer: {e}")))?;
 
         // Collect encoded output
-        let mut encoded_data = Vec::new();
+        let mut packets = Vec::new();
 
         loop {
             let output_result = self
@@ -621,14 +693,23 @@ impl AndroidEncoder {
 
                     let offset = info.offset() as usize;
                     let size = info.size() as usize;
-
-                    // Check if this is codec config (SPS/PPS)
                     let flags = info.flags();
-                    if flags & 2 != 0 {
-                        // BUFFER_FLAG_CODEC_CONFIG
+
+                    if flags & BUFFER_FLAG_CODEC_CONFIG != 0 {
                         self.codec_config = Some(buffer_data[offset..offset + size].to_vec());
-                    } else {
-                        encoded_data.extend_from_slice(&buffer_data[offset..offset + size]);
+                    } else if size > 0 {
+                        let out_pts = self
+                            .timestamps
+                            .restore(info.presentation_time_us())
+                            .unwrap_or_else(|_| {
+                                Duration::from_micros(info.presentation_time_us().max(0) as u64)
+                            });
+                        packets.push(EncodedPacket {
+                            data: buffer_data[offset..offset + size].to_vec(),
+                            is_keyframe: flags & BUFFER_FLAG_KEY_FRAME != 0,
+                            pts: out_pts,
+                            dts: out_pts,
+                        });
                     }
 
                     self.codec
@@ -643,7 +724,7 @@ impl AndroidEncoder {
             }
         }
 
-        Ok(encoded_data)
+        Ok(packets)
     }
 
     /// Get the codec configuration data (avcC/hvcC) if available.
@@ -659,34 +740,14 @@ impl Drop for AndroidEncoder {
     }
 }
 
-/// Open a hardware decoder for a crate-level codec type.
-pub fn open_decoder(
-    codec: crate::CodecType,
-    config: Option<&[u8]>,
-    width: u32,
-    height: u32,
-) -> Result<crate::DecoderInner, CodecError> {
-    let codec = match codec {
-        crate::CodecType::H264 => CodecType::H264,
-        crate::CodecType::H265 => CodecType::H265,
-        crate::CodecType::Av1 => unreachable!(),
-    };
-    AndroidDecoder::new(codec, config, width, height).map(crate::DecoderInner::Android)
+/// Open a hardware decoder for a crate-level [`DecoderConfig`].
+pub fn open_decoder(config: &DecoderConfig<'_>) -> Result<crate::DecoderInner, CodecError> {
+    AndroidDecoder::open(config).map(crate::DecoderInner::Android)
 }
 
-/// Open a hardware encoder for a crate-level codec type.
-pub fn open_encoder(
-    codec: crate::CodecType,
-    width: u32,
-    height: u32,
-    color: VideoColorInfo,
-) -> Result<crate::EncoderInner, CodecError> {
-    let codec = match codec {
-        crate::CodecType::H264 => CodecType::H264,
-        crate::CodecType::H265 => CodecType::H265,
-        crate::CodecType::Av1 => unreachable!(),
-    };
-    AndroidEncoder::new(codec, width, height, color).map(crate::EncoderInner::Android)
+/// Open a hardware encoder for a crate-level [`EncoderConfig`].
+pub fn open_encoder(config: &EncoderConfig) -> Result<crate::EncoderInner, CodecError> {
+    AndroidEncoder::open(config).map(crate::EncoderInner::Android)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

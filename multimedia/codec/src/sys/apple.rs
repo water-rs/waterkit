@@ -1,17 +1,18 @@
 //! Apple `VideoToolbox` hardware encoding and decoding.
 
-use objc2::rc::Retained;
-use objc2_core_media::{
-    CMSampleBuffer, CMSampleTimingInfo, CMTime, kCMVideoCodecType_H264, kCMVideoCodecType_HEVC,
-};
-
 use crate::{
-    CodecError, DecodePacket, DecodedPixelLayout,
+    CodecError, DEFAULT_FRAME_RATE, DecodePacket, DecodedPixelLayout, DecoderConfig,
+    EncodeFrameOptions, EncodedPacket, EncoderConfig, InputPixelFormat, LatencyMode,
     config::{decoded_pixel_layout, strip_box_header},
 };
-use objc2_core_foundation::CFRetained;
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_media::{
+    CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeFlags, kCMSampleAttachmentKey_NotSync,
+    kCMVideoCodecType_H264, kCMVideoCodecType_HEVC,
+};
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferLockBaseAddress,
+    CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
+    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
     CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -20,13 +21,26 @@ use objc2_core_video::{
 };
 use objc2_io_surface::IOSurfaceRef;
 use objc2_video_toolbox::{
-    VTCompressionSession, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord, VTEncodeInfoFlags,
+    VTCompressionSession, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord,
+    VTEncodeInfoFlags, VTSession, VTSessionSetProperty,
+    kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
+    kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_EnableLTR,
+    kVTCompressionPropertyKey_ExpectedFrameRate,
+    kVTCompressionPropertyKey_HDRMetadataInsertionMode,
+    kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_ProfileLevel,
+    kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
+    kVTCompressionPropertyKey_YCbCrMatrix, kVTDecompressionPropertyKey_RealTime,
+    kVTEncodeFrameOptionKey_ForceKeyFrame, kVTHDRMetadataInsertionMode_Auto,
+    kVTProfileLevel_HEVC_Main10_AutoLevel,
+    kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+    kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+    kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
 use std::ffi::c_void;
 use std::fmt;
-use std::ptr;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use waterkit_video_core::{
     ColorPrimaries, ColorRange, MatrixCoefficients, TransferFunction, VideoColorInfo,
 };
@@ -52,29 +66,16 @@ unsafe extern "C" {
     static kCFAllocatorDefault: *const c_void;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
-    static kVTCompressionPropertyKey_ColorPrimaries: *const c_void;
-    static kVTCompressionPropertyKey_TransferFunction: *const c_void;
-    static kVTCompressionPropertyKey_YCbCrMatrix: *const c_void;
-    static kVTCompressionPropertyKey_ProfileLevel: *const c_void;
-    static kVTProfileLevel_HEVC_Main10_AutoLevel: *const c_void;
-    static kVTCompressionPropertyKey_HDRMetadataInsertionMode: *const c_void;
-    static kVTHDRMetadataInsertionMode_Auto: *const c_void;
-    static kCVImageBufferColorPrimaries_ITU_R_709_2: *const c_void;
-    static kCVImageBufferColorPrimaries_SMPTE_C: *const c_void;
-    static kCVImageBufferColorPrimaries_ITU_R_2020: *const c_void;
-    static kCVImageBufferColorPrimaries_P3_D65: *const c_void;
-    static kCVImageBufferTransferFunction_ITU_R_709_2: *const c_void;
-    static kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ: *const c_void;
-    static kCVImageBufferTransferFunction_ITU_R_2100_HLG: *const c_void;
-    static kCVImageBufferYCbCrMatrix_ITU_R_601_4: *const c_void;
-    static kCVImageBufferYCbCrMatrix_ITU_R_709_2: *const c_void;
-    static kCVImageBufferYCbCrMatrix_ITU_R_2020: *const c_void;
-
-    fn VTSessionSetProperty(
-        session: *const c_void,
-        property_key: *const c_void,
-        property_value: *const c_void,
-    ) -> i32;
+    static kCVImageBufferColorPrimaries_ITU_R_709_2: &'static CFString;
+    static kCVImageBufferColorPrimaries_SMPTE_C: &'static CFString;
+    static kCVImageBufferColorPrimaries_ITU_R_2020: &'static CFString;
+    static kCVImageBufferColorPrimaries_P3_D65: &'static CFString;
+    static kCVImageBufferTransferFunction_ITU_R_709_2: &'static CFString;
+    static kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ: &'static CFString;
+    static kCVImageBufferTransferFunction_ITU_R_2100_HLG: &'static CFString;
+    static kCVImageBufferYCbCrMatrix_ITU_R_601_4: &'static CFString;
+    static kCVImageBufferYCbCrMatrix_ITU_R_709_2: &'static CFString;
+    static kCVImageBufferYCbCrMatrix_ITU_R_2020: &'static CFString;
 
     fn CMSampleBufferGetFormatDescription(sbuf: *mut CMSampleBuffer) -> *const c_void;
     fn CMFormatDescriptionGetExtension(desc: *const c_void, key: *const c_void) -> *const c_void;
@@ -95,8 +96,8 @@ unsafe extern "C" {
         codec_type: u32,
         width: i32,
         height: i32,
-        extensions: *const c_void,                  // CFDictionaryRef
-        format_description_out: *mut *const c_void, // CMVideoFormatDescriptionRef
+        extensions: *const c_void,
+        format_description_out: *mut *const c_void,
     ) -> i32;
 
     fn CFDictionaryCreate(
@@ -106,9 +107,9 @@ unsafe extern "C" {
         numValues: isize,
         keyCallBacks: *const c_void,
         valueCallBacks: *const c_void,
-    ) -> *const c_void; // CFDictionaryRef
+    ) -> *const c_void;
 
-    fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void; // CFDataRef
+    fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
 
     fn VTDecompressionSessionCreate(
         allocator: *const c_void,
@@ -116,7 +117,7 @@ unsafe extern "C" {
         decoder_specification: *const c_void,
         image_buffer_attributes: *const c_void,
         output_callback: *const VTDecompressionOutputCallbackRecord,
-        decompression_session_out: *mut *mut c_void, // VTDecompressionSessionRef
+        decompression_session_out: *mut *mut c_void,
     ) -> i32;
 
     fn VTDecompressionSessionDecodeFrame(
@@ -133,14 +134,14 @@ unsafe extern "C" {
 
     fn CMSampleBufferCreate(
         allocator: *const c_void,
-        data_buffer: *const c_void, // CMBlockBufferRef (we need this!)
+        data_buffer: *const c_void,
         data_ready: u8,
         make_data_ready_callback: *const c_void,
         make_data_ready_ref_con: *mut c_void,
         format_description: *const c_void,
         sample_count: isize,
         sample_timing_entry_count: isize,
-        sample_timing_array: *const c_void, // CMSampleTimingInfo
+        sample_timing_array: *const c_void,
         sample_size_entry_count: isize,
         sample_size_array: *const usize,
         sample_buffer_out: *mut *mut CMSampleBuffer,
@@ -155,7 +156,7 @@ unsafe extern "C" {
         offsetToData: usize,
         dataLength: usize,
         flags: u32,
-        blockBufferOut: *mut *const c_void, // CMBlockBufferRef
+        blockBufferOut: *mut *const c_void,
     ) -> i32;
 
     fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
@@ -178,7 +179,7 @@ unsafe extern "C" {
 
     fn CVPixelBufferCreateWithIOSurface(
         allocator: *const c_void,
-        surface: *const c_void, // IOSurfaceRef
+        surface: *const c_void,
         pixel_buffer_attributes: *const c_void,
         pixel_buffer_out: *mut *mut CVPixelBuffer,
     ) -> i32;
@@ -199,15 +200,110 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+const fn invalid_cm_time() -> CMTime {
+    CMTime {
+        value: 0,
+        timescale: 0,
+        flags: CMTimeFlags(0),
+        epoch: 0,
+    }
+}
+
+fn duration_to_cm_time(duration: Duration) -> Result<CMTime, CodecError> {
+    let nanos = i64::try_from(duration.as_nanos())
+        .map_err(|_| CodecError::EncodingFailed("timestamp or duration exceeds CMTime".into()))?;
+    Ok(CMTime {
+        value: nanos,
+        timescale: 1_000_000_000,
+        flags: CMTimeFlags::Valid,
+        epoch: 0,
+    })
+}
+
+fn cm_time_to_timestamp_ns(time: CMTime) -> Option<u64> {
+    if !time.flags.contains(CMTimeFlags::Valid) {
+        return None;
+    }
+    let value = u128::try_from(time.value).ok()?;
+    let timescale = u128::try_from(time.timescale).ok()?;
+    if timescale == 0 {
+        return None;
+    }
+    let nanoseconds = value.checked_mul(1_000_000_000)? / timescale;
+    u64::try_from(nanoseconds).ok()
+}
+
+fn set_session_property(
+    session: &VTSession,
+    key: &CFString,
+    value: &CFType,
+    label: &str,
+) -> Result<(), CodecError> {
+    let status = unsafe { VTSessionSetProperty(session, key, Some(value)) };
+    if status != 0 {
+        return Err(CodecError::InitializationFailed(format!(
+            "VTSessionSetProperty {label} failed: {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn set_session_average_bitrate(
+    session: &VTSession,
+    bits_per_second: u64,
+    as_encoding_error: bool,
+) -> Result<(), CodecError> {
+    let bitrate = i64::try_from(bits_per_second).map_err(|_| {
+        let msg = "encoder bitrate exceeds i64".to_string();
+        if as_encoding_error {
+            CodecError::EncodingFailed(msg)
+        } else {
+            CodecError::InitializationFailed(msg)
+        }
+    })?;
+    let number = CFNumber::new_i64(bitrate);
+    let status = unsafe {
+        VTSessionSetProperty(
+            session,
+            kVTCompressionPropertyKey_AverageBitRate,
+            Some(number.as_ref()),
+        )
+    };
+    if status != 0 {
+        let msg = format!("VTSessionSetProperty AverageBitRate failed: {status}");
+        return Err(if as_encoding_error {
+            CodecError::EncodingFailed(msg)
+        } else {
+            CodecError::InitializationFailed(msg)
+        });
+    }
+    Ok(())
+}
+
 /// Apple `VideoToolbox` hardware encoder.
 pub struct AppleEncoder {
-    session: Retained<VTCompressionSession>,
+    session: CFRetained<VTCompressionSession>,
     context: Arc<EncoderContext>,
     width: u32,
     height: u32,
     frame_count: i64,
+    frame_rate: u32,
     color: VideoColorInfo,
     pixel_layout: DecodedPixelLayout,
+    latency_mode: LatencyMode,
+}
+
+// SAFETY: VTCompressionSession is thread-safe for serialized access through `&mut self`,
+// and `Drop` invalidates the session before `context` is released.
+#[allow(clippy::non_send_fields_in_send_ty)]
+unsafe impl Send for AppleEncoder {}
+
+impl Drop for AppleEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            self.session.invalidate();
+        }
+    }
 }
 
 impl fmt::Debug for AppleEncoder {
@@ -216,18 +312,270 @@ impl fmt::Debug for AppleEncoder {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("frame_count", &self.frame_count)
+            .field("latency_mode", &self.latency_mode)
             .finish_non_exhaustive()
     }
 }
 
 struct EncoderContext {
-    encoded_data: Mutex<Vec<u8>>,
+    packets: Mutex<Vec<EncodedPacket>>,
     codec_config: Mutex<Option<Vec<u8>>>,
+    last_error: Mutex<Option<i32>>,
+    bit_depth_minus8: u8,
+    codec: CodecType,
 }
 
-// C-callback for VideoToolbox - receives encoded data
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::collapsible_if)]
+unsafe fn is_sample_keyframe(sample_buffer: &CMSampleBuffer) -> bool {
+    let Some(attachments) = (unsafe { sample_buffer.sample_attachments_array(false) }) else {
+        return true;
+    };
+    if attachments.count() == 0 {
+        return true;
+    }
+    let dict_ptr = unsafe { attachments.value_at_index(0) };
+    if dict_ptr.is_null() {
+        return true;
+    }
+    let dict = unsafe { &*dict_ptr.cast::<CFDictionary>() };
+    let not_sync_key: *const c_void =
+        ptr::from_ref(unsafe { kCMSampleAttachmentKey_NotSync }).cast::<c_void>();
+    let not_sync_val = unsafe { dict.value(not_sync_key) };
+    if not_sync_val.is_null() {
+        return true;
+    }
+    let not_sync_bool = unsafe { &*not_sync_val.cast::<CFBoolean>() };
+    !not_sync_bool.value()
+}
+
+unsafe fn construct_hevc_config(
+    format_desc: *const c_void,
+    bit_depth_minus8: u8,
+) -> Option<Vec<u8>> {
+    let mut vps_list = Vec::new();
+    let mut sps_list = Vec::new();
+    let mut pps_list = Vec::new();
+
+    let mut index = 0;
+    loop {
+        let mut ptr: *const u8 = ptr::null();
+        let mut size: usize = 0;
+        let mut header_len: i32 = 0;
+
+        let status = unsafe {
+            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                format_desc,
+                index,
+                &raw mut ptr,
+                &raw mut size,
+                ptr::null_mut(),
+                &raw mut header_len,
+            )
+        };
+
+        if status != 0 {
+            break;
+        }
+
+        let data = unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec();
+        if data.len() > 2 {
+            let nal_type = (data[0] >> 1) & 0x3F;
+            match nal_type {
+                32 => vps_list.push(data),
+                33 => sps_list.push(data),
+                34 => pps_list.push(data),
+                _ => {}
+            }
+        }
+
+        index += 1;
+    }
+
+    if vps_list.is_empty() && sps_list.is_empty() && pps_list.is_empty() {
+        return None;
+    }
+
+    // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord (`hvcC`).
+    let mut config = Vec::new();
+    config.push(1); // configurationVersion
+
+    if let Some(sps) = sps_list.first() {
+        if sps.len() > 15 {
+            let payload = &sps[2..];
+            config.extend_from_slice(&payload[1..13]);
+        } else {
+            config.extend_from_slice(&[0; 12]);
+        }
+    } else {
+        config.extend_from_slice(&[0; 12]);
+    }
+
+    config.push(0xF0); // reserved(4) + min_spatial_segmentation_idc(upper 4)
+    config.push(0); // min_spatial_segmentation_idc(lower 8)
+    config.push(0xFC); // reserved(6) + parallelismType(2)
+    config.push(0xFC | 1); // reserved(6) + chromaFormat (4:2:0 = 1)
+    config.push(0xF8 | (bit_depth_minus8 & 0x07)); // reserved(5) + bitDepthLumaMinus8(3)
+    config.push(0xF8 | (bit_depth_minus8 & 0x07)); // reserved(5) + bitDepthChromaMinus8(3)
+    config.push(0); // avgFrameRate (upper)
+    config.push(0); // avgFrameRate (lower)
+    config.push(0x83); // constantFrameRate=0, numTemporalLayers=0, temporalIdNested=1, lengthSizeMinusOne=3
+
+    let num_arrays = u8::from(!vps_list.is_empty())
+        + u8::from(!sps_list.is_empty())
+        + u8::from(!pps_list.is_empty());
+    config.push(num_arrays);
+
+    let mut write_array = |nal_type: u8, list: &Vec<Vec<u8>>| {
+        if list.is_empty() {
+            return;
+        }
+        config.push(0x80 | (nal_type & 0x3F));
+        let count = u16::try_from(list.len()).unwrap_or(0);
+        config.push((count >> 8) as u8);
+        config.push((count & 0xFF) as u8);
+
+        for nal in list {
+            let len = u16::try_from(nal.len()).unwrap_or(0);
+            config.push((len >> 8) as u8);
+            config.push((len & 0xFF) as u8);
+            config.extend_from_slice(nal);
+        }
+    };
+
+    write_array(32, &vps_list);
+    write_array(33, &sps_list);
+    write_array(34, &pps_list);
+
+    Some(config)
+}
+
+unsafe fn construct_avc_config(format_desc: *const c_void) -> Option<Vec<u8>> {
+    let mut sps_list = Vec::new();
+    let mut pps_list = Vec::new();
+
+    let mut index = 0;
+    loop {
+        let mut ptr: *const u8 = ptr::null();
+        let mut size: usize = 0;
+        let mut header_len: i32 = 0;
+
+        let status = unsafe {
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                format_desc,
+                index,
+                &raw mut ptr,
+                &raw mut size,
+                ptr::null_mut(),
+                &raw mut header_len,
+            )
+        };
+
+        if status != 0 {
+            break;
+        }
+
+        let data = unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec();
+        if data.len() > 1 {
+            let nal_type = data[0] & 0x1F;
+            match nal_type {
+                7 => sps_list.push(data),
+                8 => pps_list.push(data),
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+
+    if sps_list.is_empty() && pps_list.is_empty() {
+        return None;
+    }
+
+    let mut config = Vec::new();
+    config.push(1); // configurationVersion
+
+    if let Some(sps) = sps_list.first() {
+        if sps.len() > 3 {
+            config.push(sps[1]);
+            config.push(sps[2]);
+            config.push(sps[3]);
+        } else {
+            config.extend_from_slice(&[0, 0, 0]);
+        }
+    } else {
+        config.extend_from_slice(&[0, 0, 0]);
+    }
+
+    config.push(0xFF); // reserved(6) + lengthSizeMinusOne(3)
+    config.push(0xE0 | (u8::try_from(sps_list.len()).unwrap_or(0) & 0x1F));
+    for sps in &sps_list {
+        let len = u16::try_from(sps.len()).unwrap_or(0);
+        config.push((len >> 8) as u8);
+        config.push((len & 0xFF) as u8);
+        config.extend_from_slice(sps);
+    }
+
+    config.push(u8::try_from(pps_list.len()).unwrap_or(0));
+    for pps in &pps_list {
+        let len = u16::try_from(pps.len()).unwrap_or(0);
+        config.push((len >> 8) as u8);
+        config.push((len & 0xFF) as u8);
+        config.extend_from_slice(pps);
+    }
+
+    Some(config)
+}
+
+unsafe fn extract_codec_config(
+    sample_buffer: *mut CMSampleBuffer,
+    codec: CodecType,
+    bit_depth_minus8: u8,
+) -> Option<Vec<u8>> {
+    let format_desc = unsafe { CMSampleBufferGetFormatDescription(sample_buffer) };
+    if format_desc.is_null() {
+        return None;
+    }
+
+    let atoms_key = unsafe { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms };
+    let atoms = unsafe { CMFormatDescriptionGetExtension(format_desc, atoms_key) };
+    if !atoms.is_null() {
+        let (atom_name, min_len): (&[u8], isize) = match codec {
+            CodecType::H265 => (b"hvcC\0", 21),
+            CodecType::H264 => (b"avcC\0", 7),
+        };
+        let key_str = unsafe {
+            CFStringCreateWithCString(
+                kCFAllocatorDefault,
+                atom_name.as_ptr().cast::<i8>(),
+                0x0800_0100,
+            )
+        };
+        if !key_str.is_null() {
+            let atom_data = unsafe { CFDictionaryGetValue(atoms, key_str) };
+            let extracted = if atom_data.is_null() {
+                None
+            } else {
+                let len = unsafe { CFDataGetLength(atom_data) };
+                let ptr = unsafe { CFDataGetBytePtr(atom_data) };
+                if len >= min_len && !ptr.is_null() {
+                    Some(unsafe { std::slice::from_raw_parts(ptr, len.cast_unsigned()) }.to_vec())
+                } else {
+                    tracing::debug!(len, ?codec, "ignored short codec configuration atom");
+                    None
+                }
+            };
+            unsafe { CFRelease(key_str) };
+            if extracted.is_some() {
+                return extracted;
+            }
+        }
+    }
+
+    match codec {
+        CodecType::H265 => unsafe { construct_hevc_config(format_desc, bit_depth_minus8) },
+        CodecType::H264 => unsafe { construct_avc_config(format_desc) },
+    }
+}
+
+// C-callback for VideoToolbox - receives encoded access units.
 unsafe extern "C-unwind" fn encode_callback(
     output_callback_ref_con: *mut c_void,
     _source_frame_ref_con: *mut c_void,
@@ -235,8 +583,13 @@ unsafe extern "C-unwind" fn encode_callback(
     _info_flags: VTEncodeInfoFlags,
     sample_buffer: *mut CMSampleBuffer,
 ) {
+    let context = unsafe { &*(output_callback_ref_con as *const EncoderContext) };
+
     if status != 0 {
         tracing::error!(status, "VTCompressionSession callback failed");
+        if let Ok(mut err) = context.last_error.lock() {
+            *err = Some(status);
+        }
         return;
     }
 
@@ -244,288 +597,56 @@ unsafe extern "C-unwind" fn encode_callback(
         return;
     }
 
-    // Cast context
-    let context = unsafe { &*(output_callback_ref_con as *const EncoderContext) };
-
-    // Extract encoded data
     unsafe {
-        // Use the method-based API: CMSampleBuffer::data_buffer()
         let sample_buf_ref = &*sample_buffer;
+
+        // Extract codec config on the first emitted sample.
+        let need_config = context.codec_config.lock().is_ok_and(|lock| lock.is_none());
+        if need_config
+            && let Some(config) =
+                extract_codec_config(sample_buffer, context.codec, context.bit_depth_minus8)
+            && let Ok(mut lock) = context.codec_config.lock()
+        {
+            *lock = Some(config);
+        }
+
         if let Some(data_buffer) = sample_buf_ref.data_buffer() {
             let data_len = data_buffer.data_length();
             if data_len > 0 {
                 let mut encoded_data = vec![0u8; data_len];
-                let dest_ptr = NonNull::new(encoded_data.as_mut_ptr().cast::<c_void>()).unwrap();
-                let result = data_buffer.copy_data_bytes(0, data_len, dest_ptr);
-
-                if result == 0 {
-                    if let Ok(mut lock) = context.encoded_data.lock() {
-                        lock.extend_from_slice(&encoded_data);
+                let dest_ptr = NonNull::new(encoded_data.as_mut_ptr().cast::<c_void>())
+                    .expect("non-empty Vec has non-null pointer");
+                let copy_status = data_buffer.copy_data_bytes(0, data_len, dest_ptr);
+                if copy_status != 0 {
+                    tracing::error!(copy_status, "CMBlockBuffer copy_data_bytes failed");
+                    if let Ok(mut err) = context.last_error.lock() {
+                        *err = Some(copy_status);
                     }
+                    return;
                 }
-            }
-        }
 
-        // Extract codec config if needed
-        let need_config = context.codec_config.lock().is_ok_and(|lock| lock.is_none());
-
-        if need_config {
-            fn construct_hevc_config(format_desc: *const c_void) -> Option<Vec<u8>> {
-                unsafe {
-                    let mut vps_list = Vec::new();
-                    let mut sps_list = Vec::new();
-                    let mut pps_list = Vec::new();
-
-                    let mut index = 0;
-                    loop {
-                        let mut ptr: *const u8 = ptr::null();
-                        let mut size: usize = 0;
-                        let mut header_len: i32 = 0;
-
-                        let status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
-                            format_desc,
-                            index,
-                            &raw mut ptr,
-                            &raw mut size,
-                            ptr::null_mut(),
-                            &raw mut header_len,
-                        );
-
-                        if status != 0 {
-                            break;
-                        }
-
-                        let data = std::slice::from_raw_parts(ptr, size).to_vec();
-                        if data.len() > 2 {
-                            let nal_type = (data[0] >> 1) & 0x3F;
-                            match nal_type {
-                                32 => vps_list.push(data),
-                                33 => sps_list.push(data),
-                                34 => pps_list.push(data),
-                                _ => {}
-                            }
-                        }
-
-                        index += 1;
-                    }
-
-                    if vps_list.is_empty() && sps_list.is_empty() && pps_list.is_empty() {
-                        return None;
-                    }
-
-                    // Construct hvcC
-                    // Ref: ISO 14496-15
-                    let mut config = Vec::new();
-
-                    // Header
-                    config.push(1); // version
-
-                    // Header fields from SPS
-                    if let Some(sps) = sps_list.first() {
-                        // SPS payload starts after 2 byte header.
-                        // But we also skip 1 byte (max sub layers etc)
-                        // Then 12 bytes profile_tier_level
-                        if sps.len() > 15 {
-                            let payload = &sps[2..];
-                            // Skip 1 byte (video_param_set_id stuff usually? No, max_sub_layers_minus1 etc)
-                            // Actually, let's look at profile_tier_level structure in SPS.
-                            // It starts at byte 1 of payload (after max_sub_layers byte) IF sps_max_sub_layers_minus1 is there.
-                            // For simple profile, yes.
-                            config.extend_from_slice(&payload[1..13]); // 12 bytes profile/tier/level/constraints
-                        } else {
-                            // Fallback defaults
-                            config.extend_from_slice(&[0; 12]);
-                        }
+                let pts_cm = sample_buf_ref.presentation_time_stamp();
+                let dts_cm = sample_buf_ref.decode_time_stamp();
+                let pts =
+                    cm_time_to_timestamp_ns(pts_cm).map_or(Duration::ZERO, Duration::from_nanos);
+                let dts = if dts_cm.flags.contains(CMTimeFlags::Valid) {
+                    if dts_cm.value < 0 {
+                        Duration::ZERO
                     } else {
-                        config.extend_from_slice(&[0; 12]);
+                        cm_time_to_timestamp_ns(dts_cm).map_or(pts, Duration::from_nanos)
                     }
+                } else {
+                    pts
+                };
+                let is_keyframe = is_sample_keyframe(sample_buf_ref);
 
-                    config.push(0); // min_spatial_segmentation_idc (upper)
-                    config.push(0); // min_spatial_segmentation_idc (lower)
-                    config.push(0); // parallelismType
-                    config.push(1); // chromaFormat (4:2:0 = 1)
-                    config.push(0); // bitDepthLumaMinus8
-                    config.push(0); // bitDepthChromaMinus8
-                    config.push(0); // avgFrameRate (upper)
-                    config.push(0); // avgFrameRate (lower)
-
-                    // constFrameRate(2bit), numTemporalLayers(3bit), temporalIdNested(1bit), lengthSizeMinusOne(2bit)
-                    // lengthSizeMinusOne = 3 (4 bytes) -> 0x03.
-                    // numTemporalLayers = 1 -> 0x08?
-                    // Let's use 0x0F (nested + lengthSize=3)
-                    config.push(0x83); // temporalIdNested=1, lengthSizeMinusOne=3. 
-
-                    // NumArrays
-                    let num_arrays = u8::from(!vps_list.is_empty())
-                        + u8::from(!sps_list.is_empty())
-                        + u8::from(!pps_list.is_empty());
-                    config.push(num_arrays);
-
-                    // Arrays
-                    let mut write_array = |nal_type: u8, list: &Vec<Vec<u8>>| {
-                        if list.is_empty() {
-                            return;
-                        }
-                        // Array header: completeness(1bit), reserved(1bit), nal_unit_type(6bits)
-                        config.push(0x80 | (nal_type & 0x3F)); // completeness=1
-
-                        // Num NALUs
-                        let count = u16::try_from(list.len()).unwrap_or(0);
-                        config.push((count >> 8) as u8);
-                        config.push((count & 0xFF) as u8);
-
-                        for nal in list {
-                            let len = u16::try_from(nal.len()).unwrap_or(0);
-                            config.push((len >> 8) as u8);
-                            config.push((len & 0xFF) as u8);
-                            config.extend_from_slice(nal);
-                        }
-                    };
-
-                    write_array(32, &vps_list); // VPS
-                    write_array(33, &sps_list); // SPS
-                    write_array(34, &pps_list); // PPS
-
-                    Some(config)
-                }
-            }
-
-            fn construct_avc_config(format_desc: *const c_void) -> Option<Vec<u8>> {
-                unsafe {
-                    // Get SPS and PPS
-                    let mut sps_list = Vec::new();
-                    let mut pps_list = Vec::new();
-
-                    let mut index = 0;
-                    loop {
-                        let mut ptr: *const u8 = ptr::null();
-                        let mut size: usize = 0;
-                        let mut header_len: i32 = 0;
-
-                        let status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                            format_desc,
-                            index,
-                            &raw mut ptr,
-                            &raw mut size,
-                            ptr::null_mut(),
-                            &raw mut header_len,
-                        );
-
-                        if status != 0 {
-                            break;
-                        }
-
-                        let data = std::slice::from_raw_parts(ptr, size).to_vec();
-                        // H.264 NAL header 1 byte. Type low 5 bits.
-                        // SPS=7, PPS=8
-                        if data.len() > 1 {
-                            let nal_type = data[0] & 0x1F;
-                            match nal_type {
-                                7 => sps_list.push(data),
-                                8 => pps_list.push(data),
-                                _ => {}
-                            }
-                        }
-                        index += 1;
-                    }
-
-                    if sps_list.is_empty() && pps_list.is_empty() {
-                        return None;
-                    }
-
-                    // Construct avcC
-                    let mut config = Vec::new();
-                    config.push(1); // version
-
-                    if let Some(sps) = sps_list.first() {
-                        if sps.len() > 3 {
-                            config.push(sps[1]); // profile
-                            config.push(sps[2]); // compat
-                            config.push(sps[3]); // level
-                        } else {
-                            config.extend_from_slice(&[0, 0, 0]);
-                        }
-                    } else {
-                        config.extend_from_slice(&[0, 0, 0]);
-                    }
-
-                    config.push(0xFF); // 111111 + lengthSizeMinusOne(3)
-
-                    // Num SPS
-                    config.push(0xE0 | (u8::try_from(sps_list.len()).unwrap_or(0) & 0x1F));
-                    for sps in &sps_list {
-                        let len = u16::try_from(sps.len()).unwrap_or(0);
-                        config.push((len >> 8) as u8);
-                        config.push((len & 0xFF) as u8);
-                        config.extend_from_slice(sps);
-                    }
-
-                    // Num PPS
-                    config.push(u8::try_from(pps_list.len()).unwrap_or(0));
-                    for pps in &pps_list {
-                        let len = u16::try_from(pps.len()).unwrap_or(0);
-                        config.push((len >> 8) as u8);
-                        config.push((len & 0xFF) as u8);
-                        config.extend_from_slice(pps);
-                    }
-
-                    Some(config)
-                }
-            }
-
-            let format_desc = CMSampleBufferGetFormatDescription(sample_buffer);
-            if !format_desc.is_null() {
-                // First try standard extension lookup (cheap)
-                let atoms_key = kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms;
-                let atoms = CMFormatDescriptionGetExtension(format_desc, atoms_key);
-                let mut found_config = false;
-
-                if !atoms.is_null() {
-                    let hvc_c_str = b"hvcC\0";
-
-                    let key_str = CFStringCreateWithCString(
-                        kCFAllocatorDefault,
-                        hvc_c_str.as_ptr().cast::<i8>(),
-                        0x0800_0100,
-                    );
-
-                    if !key_str.is_null() {
-                        let hvc_data = CFDictionaryGetValue(atoms, key_str);
-                        if !hvc_data.is_null() {
-                            let len = CFDataGetLength(hvc_data);
-                            let ptr = CFDataGetBytePtr(hvc_data);
-                            if len > 20 && !ptr.is_null() {
-                                // Basic check: > 20 bytes for HEVC
-                                let config_bytes =
-                                    std::slice::from_raw_parts(ptr, len.cast_unsigned()).to_vec();
-                                if let Ok(mut lock) = context.codec_config.lock() {
-                                    *lock = Some(config_bytes);
-                                    found_config = true;
-                                }
-                            } else {
-                                tracing::debug!(len, "ignored invalid atomic hvcC extension");
-                            }
-                        }
-                        CFRelease(key_str);
-                    }
-                }
-
-                if !found_config {
-                    // Try manual construction
-                    let manual_config = construct_hevc_config(format_desc);
-                    if let Some(config) = manual_config {
-                        if let Ok(mut lock) = context.codec_config.lock() {
-                            *lock = Some(config);
-                        }
-                    } else {
-                        // Try AVC
-                        let manual_avc = construct_avc_config(format_desc);
-                        if let Some(config) = manual_avc
-                            && let Ok(mut lock) = context.codec_config.lock()
-                        {
-                            *lock = Some(config);
-                        }
-                    }
+                if let Ok(mut lock) = context.packets.lock() {
+                    lock.push(EncodedPacket {
+                        data: encoded_data,
+                        is_keyframe,
+                        pts,
+                        dts,
+                    });
                 }
             }
         }
@@ -533,239 +654,356 @@ unsafe extern "C-unwind" fn encode_callback(
 }
 
 impl AppleEncoder {
-    /// Create a new Apple hardware encoder with default 1080p dimensions.
-    #[allow(dead_code)]
-    pub fn new(codec: CodecType) -> Result<Self, CodecError> {
-        Self::with_size(codec, 1920, 1080, VideoColorInfo::default())
-    }
-
-    /// Create encoder with specific dimensions.
+    /// Open an Apple `VideoToolbox` hardware encoder from [`EncoderConfig`].
     ///
     /// # Errors
     ///
-    /// Returns `CodecError::InitializationFailed` if `VideoToolbox` session creation fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal session pointer cannot be wrapped in `NonNull`.
-    pub fn with_size(
-        codec: CodecType,
-        width: u32,
-        height: u32,
-        color: VideoColorInfo,
-    ) -> Result<Self, CodecError> {
-        Self::with_layout(codec, width, height, color, DecodedPixelLayout::Nv12)
-    }
+    /// Returns [`CodecError::Unsupported`] for unsupported format combinations or
+    /// [`CodecError::InitializationFailed`] if session creation or property setup fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn open(config: &EncoderConfig) -> Result<Self, CodecError> {
+        let codec = match config.codec {
+            crate::CodecType::H264 => CodecType::H264,
+            crate::CodecType::H265 => CodecType::H265,
+            crate::CodecType::Av1 => {
+                return Err(CodecError::Unsupported(
+                    "AV1 is not handled by Apple VideoToolbox encoder".into(),
+                ));
+            }
+        };
+        let (pixel_layout, bit_depth_minus8) = match config.pixel_format {
+            InputPixelFormat::Nv12 => (DecodedPixelLayout::Nv12, 0),
+            InputPixelFormat::P010 => {
+                if codec != CodecType::H265 {
+                    return Err(CodecError::Unsupported(
+                        "10-bit P010 hardware encoding requires H.265 (HEVC Main10)".into(),
+                    ));
+                }
+                (DecodedPixelLayout::P010, 2)
+            }
+        };
 
-    /// Create a 10-bit P010 HEVC Main10 hardware encoder with specific dimensions.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodecError::Unsupported`] for non-HEVC codecs or
-    /// [`CodecError::InitializationFailed`] if `VideoToolbox` session creation
-    /// or Main10 configuration fails.
-    pub fn with_size_p010(
-        codec: CodecType,
-        width: u32,
-        height: u32,
-        color: VideoColorInfo,
-    ) -> Result<Self, CodecError> {
-        if codec != CodecType::H265 {
-            return Err(CodecError::Unsupported(
-                "10-bit P010 hardware encoding requires H.265 (HEVC Main10)".into(),
-            ));
-        }
-        Self::with_layout(codec, width, height, color, DecodedPixelLayout::P010)
-    }
-
-    fn with_layout(
-        codec: CodecType,
-        width: u32,
-        height: u32,
-        color: VideoColorInfo,
-        pixel_layout: DecodedPixelLayout,
-    ) -> Result<Self, CodecError> {
         let codec_type = match codec {
             CodecType::H264 => kCMVideoCodecType_H264,
             CodecType::H265 => kCMVideoCodecType_HEVC,
         };
 
+        let encoder_spec = if config.latency_mode == LatencyMode::LowLatency {
+            let cf_true: &CFType = CFBoolean::new(true).as_ref();
+            let keys = unsafe {
+                [
+                    kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+                    kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+                ]
+            };
+            Some(CFDictionary::<CFString, CFType>::from_slices(
+                &keys,
+                &[cf_true, cf_true],
+            ))
+        } else {
+            None
+        };
+
         let context = Arc::new(EncoderContext {
-            encoded_data: Mutex::new(Vec::new()),
+            packets: Mutex::new(Vec::new()),
             codec_config: Mutex::new(None),
+            last_error: Mutex::new(None),
+            bit_depth_minus8,
+            codec,
         });
         let context_ptr = Arc::as_ptr(&context) as *mut c_void;
 
         let mut session_ptr: *mut VTCompressionSession = ptr::null_mut();
-
-        unsafe {
-            let status = VTCompressionSession::create(
-                None, // allocator
-                width.cast_signed(),
-                height.cast_signed(),
+        let status = unsafe {
+            VTCompressionSession::create(
+                None,
+                config.width.cast_signed(),
+                config.height.cast_signed(),
                 codec_type,
-                None, // encoderSpecification
-                None, // sourceImageBufferAttributes
-                None, // compressedDataAllocator
+                encoder_spec.as_deref().map(CFDictionary::as_opaque),
+                None,
+                None,
                 Some(encode_callback),
                 context_ptr,
-                NonNull::new(&raw mut session_ptr).unwrap(),
-            );
-
-            if status != 0 {
-                return Err(CodecError::InitializationFailed(format!(
-                    "VT error: {status}"
-                )));
-            }
+                NonNull::from(&mut session_ptr),
+            )
+        };
+        if status != 0 {
+            return Err(CodecError::InitializationFailed(format!(
+                "VTCompressionSessionCreate failed: {status}"
+            )));
         }
 
-        let session = unsafe { Retained::retain(session_ptr) }
-            .ok_or_else(|| CodecError::InitializationFailed("Failed to retain session".into()))?;
+        let session_nonnull = NonNull::new(session_ptr).ok_or_else(|| {
+            CodecError::InitializationFailed("VTCompressionSessionCreate returned null".into())
+        })?;
+        // SAFETY: VTCompressionSessionCreate follows the CoreFoundation Create Rule (+1 retained).
+        let session = unsafe { CFRetained::from_raw(session_nonnull) };
+        let vt_session: &VTSession = session.as_ref();
+
         if pixel_layout == DecodedPixelLayout::P010 {
-            let session_ptr = ptr::from_ref(&*session).cast::<c_void>();
-            let profile_status = unsafe {
-                VTSessionSetProperty(
-                    session_ptr,
+            unsafe {
+                set_session_property(
+                    vt_session,
                     kVTCompressionPropertyKey_ProfileLevel,
-                    kVTProfileLevel_HEVC_Main10_AutoLevel,
-                )
-            };
-            if profile_status != 0 {
-                return Err(CodecError::InitializationFailed(format!(
-                    "VTSessionSetProperty HEVC Main10 profile failed: {profile_status}"
-                )));
-            }
-            if matches!(color.transfer, TransferFunction::Pq | TransferFunction::Hlg) {
-                let hdr_status = unsafe {
-                    VTSessionSetProperty(
-                        session_ptr,
+                    kVTProfileLevel_HEVC_Main10_AutoLevel.as_ref(),
+                    "HEVC Main10 ProfileLevel",
+                )?;
+                if matches!(
+                    config.color.transfer,
+                    TransferFunction::Pq | TransferFunction::Hlg
+                ) {
+                    set_session_property(
+                        vt_session,
                         kVTCompressionPropertyKey_HDRMetadataInsertionMode,
-                        kVTHDRMetadataInsertionMode_Auto,
-                    )
-                };
-                if hdr_status != 0 {
-                    return Err(CodecError::InitializationFailed(format!(
-                        "VTSessionSetProperty HDRMetadataInsertionMode failed: {hdr_status}"
-                    )));
+                        kVTHDRMetadataInsertionMode_Auto.as_ref(),
+                        "HDRMetadataInsertionMode",
+                    )?;
                 }
             }
         }
-        set_video_toolbox_color(&session, color)?;
+
+        set_video_toolbox_color(vt_session, config.color)?;
+
+        let cf_true: &CFType = CFBoolean::new(true).as_ref();
+        let cf_false: &CFType = CFBoolean::new(false).as_ref();
+        match config.latency_mode {
+            LatencyMode::LowLatency => unsafe {
+                set_session_property(
+                    vt_session,
+                    kVTCompressionPropertyKey_RealTime,
+                    cf_true,
+                    "RealTime",
+                )?;
+                set_session_property(
+                    vt_session,
+                    kVTCompressionPropertyKey_AllowFrameReordering,
+                    cf_false,
+                    "AllowFrameReordering",
+                )?;
+            },
+            LatencyMode::Realtime => unsafe {
+                set_session_property(
+                    vt_session,
+                    kVTCompressionPropertyKey_RealTime,
+                    cf_true,
+                    "RealTime",
+                )?;
+            },
+            LatencyMode::Quality => unsafe {
+                set_session_property(
+                    vt_session,
+                    kVTCompressionPropertyKey_RealTime,
+                    cf_false,
+                    "RealTime",
+                )?;
+            },
+        }
+
+        if config.enable_ltr {
+            unsafe {
+                set_session_property(
+                    vt_session,
+                    kVTCompressionPropertyKey_EnableLTR,
+                    cf_true,
+                    "EnableLTR",
+                )?;
+            }
+        }
+
+        if let Some(bitrate) = config.bitrate {
+            set_session_average_bitrate(vt_session, bitrate, false)?;
+        }
+
+        if let Some(fps) = config.frame_rate {
+            let fps_num = CFNumber::new_f64(f64::from(fps));
+            unsafe {
+                set_session_property(
+                    vt_session,
+                    kVTCompressionPropertyKey_ExpectedFrameRate,
+                    fps_num.as_ref(),
+                    "ExpectedFrameRate",
+                )?;
+            }
+        }
+
+        if let Some(interval) = config.keyframe_interval {
+            let interval_i32 = i32::try_from(interval).map_err(|_| {
+                CodecError::InitializationFailed("keyframe_interval exceeds i32".into())
+            })?;
+            let interval_num = CFNumber::new_i32(interval_i32);
+            unsafe {
+                set_session_property(
+                    vt_session,
+                    kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                    interval_num.as_ref(),
+                    "MaxKeyFrameInterval",
+                )?;
+            }
+        }
+
+        let prepare_status = unsafe { session.prepare_to_encode_frames() };
+        if prepare_status != 0 {
+            return Err(CodecError::InitializationFailed(format!(
+                "VTCompressionSessionPrepareToEncodeFrames failed: {prepare_status}"
+            )));
+        }
 
         Ok(Self {
             session,
             context,
-            width,
-            height,
+            width: config.width,
+            height: config.height,
             frame_count: 0,
-            color,
+            frame_rate: config.frame_rate.unwrap_or(DEFAULT_FRAME_RATE),
+            color: config.color,
             pixel_layout,
+            latency_mode: config.latency_mode,
         })
     }
 
-    /// Encode directly from `IOSurface` pointer (zero-copy from `ScreenCaptureKit`).
-    ///
-    /// This method takes an `IOSurface` pointer and creates a `CVPixelBuffer` from it,
-    /// allowing `VideoToolbox` to encode directly from GPU memory without any CPU copy.
-    ///
-    /// # Errors
-    ///
-    /// Returns `CodecError::EncodingFailed` if `CVPixelBuffer` creation or encoding fails.
-    pub fn encode_iosurface(&mut self, iosurface_ptr: u64) -> Result<Vec<u8>, CodecError> {
-        if iosurface_ptr == 0 {
-            return Err(CodecError::EncodingFailed("NULL IOSurface pointer".into()));
+    /// Dynamically updates target average bitrate without recreating the session.
+    pub fn set_bitrate(&self, bits_per_second: u64) -> Result<(), CodecError> {
+        set_session_average_bitrate(self.session.as_ref(), bits_per_second, true)
+    }
+
+    /// Encode directly from a Core Video `CVPixelBuffer` (zero-copy).
+    pub fn encode_pixel_buffer(
+        &mut self,
+        buffer: &CVPixelBuffer,
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
+        self.clear_last_error()?;
+
+        let fps_i32 = i32::try_from(self.frame_rate).unwrap_or(30);
+        let presentation_time = match opts.pts {
+            Some(pts) => duration_to_cm_time(pts)?,
+            None => CMTime {
+                value: self.frame_count,
+                timescale: fps_i32,
+                flags: CMTimeFlags::Valid,
+                epoch: 0,
+            },
+        };
+        self.frame_count += 1;
+
+        let duration = match opts.duration {
+            Some(dur) => duration_to_cm_time(dur)?,
+            None => CMTime {
+                value: 1,
+                timescale: fps_i32,
+                flags: CMTimeFlags::Valid,
+                epoch: 0,
+            },
+        };
+
+        let frame_properties = opts.force_keyframe.then(|| {
+            let key = unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame };
+            let val: &CFType = CFBoolean::new(true).as_ref();
+            CFDictionary::<CFString, CFType>::from_slices(&[key], &[val])
+        });
+
+        let mut info_flags = VTEncodeInfoFlags(0);
+        let status = unsafe {
+            self.session.encode_frame(
+                buffer,
+                presentation_time,
+                duration,
+                frame_properties.as_deref().map(CFDictionary::as_opaque),
+                ptr::null_mut(),
+                &raw mut info_flags,
+            )
+        };
+        if status != 0 {
+            return Err(CodecError::EncodingFailed(format!(
+                "VTCompressionSessionEncodeFrame failed: {status}"
+            )));
         }
 
-        // Create CVPixelBuffer from IOSurface (zero-copy)
+        self.check_last_error()?;
+
+        // In LowLatency mode, `hevc.rtvc` / low-latency rate control typically delivers
+        // output synchronously inside `encode_frame`; skip `complete_frames` when output
+        // already arrived to avoid per-frame pipeline stalls.
+        let need_complete = self.latency_mode != LatencyMode::LowLatency
+            || self
+                .context
+                .packets
+                .lock()
+                .map_err(|_| CodecError::EncodingFailed("encoder packet lock poisoned".into()))?
+                .is_empty();
+
+        if need_complete {
+            let complete_status = unsafe { self.session.complete_frames(invalid_cm_time()) };
+            if complete_status != 0 {
+                return Err(CodecError::EncodingFailed(format!(
+                    "VTCompressionSessionCompleteFrames failed: {complete_status}"
+                )));
+            }
+            self.check_last_error()?;
+        }
+
+        self.take_encoded_packets()
+    }
+
+    /// Encode directly from an `IOSurface` (zero-copy).
+    pub fn encode_io_surface(
+        &mut self,
+        surface: &IOSurfaceRef,
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
         let mut pixel_buffer_ptr: *mut CVPixelBuffer = ptr::null_mut();
         let pixel_buffer = unsafe {
             let status = CVPixelBufferCreateWithIOSurface(
-                ptr::null(),                    // default allocator
-                iosurface_ptr as *const c_void, // IOSurfaceRef
-                ptr::null(),                    // pixelBufferAttributes
+                ptr::null(),
+                ptr::from_ref(surface).cast::<c_void>(),
+                ptr::null(),
                 &raw mut pixel_buffer_ptr,
             );
-
             if status != 0 || pixel_buffer_ptr.is_null() {
                 return Err(CodecError::EncodingFailed(format!(
                     "CVPixelBufferCreateWithIOSurface failed: {status}"
                 )));
             }
-
-            // Follows CoreFoundation create rule: returned object is +1 retained.
+            // SAFETY: CVPixelBufferCreateWithIOSurface follows the CoreFoundation Create Rule (+1).
             CFRetained::from_raw(NonNull::new_unchecked(pixel_buffer_ptr))
         };
 
-        // Clear output buffer
-        if let Ok(mut lock) = self.context.encoded_data.lock() {
-            lock.clear();
-        }
-
-        // Encode the frame
-        let pixel_buffer_ref: &CVPixelBuffer = &pixel_buffer;
-
-        unsafe {
-            use objc2_core_media::CMTimeFlags;
-
-            let presentation_time = CMTime {
-                value: self.frame_count,
-                timescale: 30,
-                flags: CMTimeFlags(1),
-                epoch: 0,
-            };
-            self.frame_count += 1;
-
-            let duration = CMTime {
-                value: 1,
-                timescale: 30,
-                flags: CMTimeFlags(1),
-                epoch: 0,
-            };
-
-            let mut info_flags = VTEncodeInfoFlags(0);
-            let status = self.session.encode_frame(
-                pixel_buffer_ref,
-                presentation_time,
-                duration,
-                None,
-                ptr::null_mut(),
-                &raw mut info_flags,
-            );
-
-            if status != 0 {
-                return Err(CodecError::EncodingFailed(format!(
-                    "encode_frame failed: {status}"
-                )));
-            }
-
-            // Force completion
-            let complete_time = CMTime {
-                value: i64::MAX,
-                timescale: 1,
-                flags: CMTimeFlags(1),
-                epoch: 0,
-            };
-            let complete_status = self.session.complete_frames(complete_time);
-
-            if complete_status != 0 {
-                return Err(CodecError::EncodingFailed(format!(
-                    "complete_frames failed: {complete_status}"
-                )));
-            }
-        }
-
-        // Return encoded data
-        let result = self
-            .context
-            .encoded_data
-            .lock()
-            .map(|lock| lock.clone())
-            .map_err(|_| CodecError::EncodingFailed("Lock error".into()))?;
-
-        Ok(result)
+        self.encode_pixel_buffer(&pixel_buffer, opts)
     }
 
-    /// Get the codec configuration data (e.g. hvcC or avcC atom) if available.
+    /// Encode NV12 data.
+    pub fn encode_nv12(
+        &mut self,
+        nv12: &[u8],
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
+        self.encode_biplanar(nv12, DecodedPixelLayout::Nv12, opts)
+    }
+
+    /// Encode 10-bit P010 data.
+    pub fn encode_p010(
+        &mut self,
+        p010: &[u8],
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
+        self.encode_biplanar(p010, DecodedPixelLayout::P010, opts)
+    }
+
+    /// Flush all pending frames from `VideoToolbox`.
+    pub fn flush(&mut self) -> Result<Vec<EncodedPacket>, CodecError> {
+        self.clear_last_error()?;
+        let status = unsafe { self.session.complete_frames(invalid_cm_time()) };
+        if status != 0 {
+            return Err(CodecError::EncodingFailed(format!(
+                "VTCompressionSessionCompleteFrames failed: {status}"
+            )));
+        }
+        self.check_last_error()?;
+        self.take_encoded_packets()
+    }
+
+    /// Get the codec configuration data (`hvcC` or `avcC` atom) if available.
     #[must_use]
     pub fn get_codec_config(&self) -> Option<Vec<u8>> {
         self.context
@@ -773,27 +1011,13 @@ impl AppleEncoder {
             .lock()
             .map_or(None, |lock| lock.clone())
     }
-}
 
-impl AppleEncoder {
-    /// Encode NV12 data.
-    pub fn encode_nv12(&mut self, nv12: &[u8]) -> Result<Vec<u8>, CodecError> {
-        self.encode_biplanar(nv12, DecodedPixelLayout::Nv12)
-    }
-
-    /// Encode 10-bit P010 data (`width * height * 2` bytes Y plane followed by
-    /// `width * (height / 2) * 2` bytes interleaved UV plane, little-endian
-    /// `u16` samples in the top 10 bits).
-    pub fn encode_p010(&mut self, p010: &[u8]) -> Result<Vec<u8>, CodecError> {
-        self.encode_biplanar(p010, DecodedPixelLayout::P010)
-    }
-
-    #[allow(clippy::too_many_lines)]
     fn encode_biplanar(
         &mut self,
         data: &[u8],
         expected_layout: DecodedPixelLayout,
-    ) -> Result<Vec<u8>, CodecError> {
+        opts: EncodeFrameOptions,
+    ) -> Result<Vec<EncodedPacket>, CodecError> {
         if self.pixel_layout != expected_layout {
             return Err(CodecError::EncodingFailed(format!(
                 "encoder expects {:?} frames, got {:?}",
@@ -838,37 +1062,27 @@ impl AppleEncoder {
                 self.height as usize,
                 pixel_format,
                 None,
-                NonNull::new(&raw mut pixel_buffer_ptr).unwrap(),
+                NonNull::from(&mut pixel_buffer_ptr),
             );
-
             if status != 0 || pixel_buffer_ptr.is_null() {
                 return Err(CodecError::EncodingFailed(format!(
                     "CVPixelBufferCreate failed: {status}"
                 )));
             }
-            // Follows CoreFoundation create rule: returned object is +1 retained.
             CFRetained::from_raw(NonNull::new_unchecked(pixel_buffer_ptr))
         };
 
-        let pixel_buffer_ref: &CVPixelBuffer = &pixel_buffer;
-
         unsafe {
-            use objc2_core_video::{
-                CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
-                CVPixelBufferLockFlags,
-            };
-
             let lock_status =
-                CVPixelBufferLockBaseAddress(pixel_buffer_ref, CVPixelBufferLockFlags(0));
+                CVPixelBufferLockBaseAddress(&pixel_buffer, CVPixelBufferLockFlags(0));
             if lock_status != 0 {
                 return Err(CodecError::EncodingFailed(format!(
                     "CVPixelBufferLockBaseAddress failed: {lock_status}"
                 )));
             }
 
-            // Copy Y plane
-            let y_base = CVPixelBufferGetBaseAddressOfPlane(pixel_buffer_ref, 0);
-            let y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer_ref, 0);
+            let y_base = CVPixelBufferGetBaseAddressOfPlane(&pixel_buffer, 0);
+            let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&pixel_buffer, 0);
             for row in 0..self.height as usize {
                 ptr::copy_nonoverlapping(
                     data.as_ptr().add(row * row_bytes),
@@ -877,9 +1091,8 @@ impl AppleEncoder {
                 );
             }
 
-            // Copy UV plane
-            let uv_base = CVPixelBufferGetBaseAddressOfPlane(pixel_buffer_ref, 1);
-            let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer_ref, 1);
+            let uv_base = CVPixelBufferGetBaseAddressOfPlane(&pixel_buffer, 1);
+            let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&pixel_buffer, 1);
             let uv_height = self.height as usize / 2;
             for row in 0..uv_height {
                 ptr::copy_nonoverlapping(
@@ -889,82 +1102,53 @@ impl AppleEncoder {
                 );
             }
 
-            CVPixelBufferUnlockBaseAddress(pixel_buffer_ref, CVPixelBufferLockFlags(0));
+            CVPixelBufferUnlockBaseAddress(&pixel_buffer, CVPixelBufferLockFlags(0));
         }
 
-        // Clear output buffer
-        if let Ok(mut lock) = self.context.encoded_data.lock() {
-            lock.clear();
-        }
+        self.encode_pixel_buffer(&pixel_buffer, opts)
+    }
 
-        // Encode
-        unsafe {
-            use objc2_core_media::CMTimeFlags;
-
-            let presentation_time = CMTime {
-                value: self.frame_count,
-                timescale: 30,
-                flags: CMTimeFlags(1),
-                epoch: 0,
-            };
-            self.frame_count += 1;
-
-            let duration = CMTime {
-                value: 1,
-                timescale: 30,
-                flags: CMTimeFlags(1),
-                epoch: 0,
-            };
-
-            let mut info_flags = VTEncodeInfoFlags(0);
-            let status = self.session.encode_frame(
-                pixel_buffer_ref,
-                presentation_time,
-                duration,
-                None,
-                ptr::null_mut(),
-                &raw mut info_flags,
-            );
-
-            if status != 0 {
-                return Err(CodecError::EncodingFailed(format!(
-                    "encode_frame failed: {status}"
-                )));
-            }
-
-            let complete_time = CMTime {
-                value: i64::MAX,
-                timescale: 1,
-                flags: CMTimeFlags(1),
-                epoch: 0,
-            };
-            let complete_status = self.session.complete_frames(complete_time);
-
-            if complete_status != 0 {
-                return Err(CodecError::EncodingFailed(format!(
-                    "complete_frames failed: {complete_status}"
-                )));
-            }
-        }
-
-        self.context
-            .encoded_data
+    fn clear_last_error(&self) -> Result<(), CodecError> {
+        *self
+            .context
+            .last_error
             .lock()
-            .map(|lock| lock.clone())
-            .map_err(|_| CodecError::EncodingFailed("Lock error".into()))
+            .map_err(|_| CodecError::EncodingFailed("encoder error lock poisoned".into()))? = None;
+        Ok(())
+    }
+
+    fn check_last_error(&self) -> Result<(), CodecError> {
+        let err = self
+            .context
+            .last_error
+            .lock()
+            .map_err(|_| CodecError::EncodingFailed("encoder error lock poisoned".into()))?
+            .take();
+        if let Some(status) = err {
+            return Err(CodecError::EncodingFailed(format!(
+                "VTCompressionSession callback failed: {status}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn take_encoded_packets(&self) -> Result<Vec<EncodedPacket>, CodecError> {
+        let mut guard = self
+            .context
+            .packets
+            .lock()
+            .map_err(|_| CodecError::EncodingFailed("encoder packet lock poisoned".into()))?;
+        Ok(std::mem::take(&mut *guard))
     }
 }
 
-fn set_video_toolbox_color(
-    session: &VTCompressionSession,
-    color: VideoColorInfo,
-) -> Result<(), CodecError> {
+fn set_video_toolbox_color(session: &VTSession, color: VideoColorInfo) -> Result<(), CodecError> {
     if color.dolby_vision {
         return Err(CodecError::Unsupported(
             "VideoToolbox cannot signal Dolby Vision metadata".into(),
         ));
     }
-    let primaries = unsafe {
+    let primaries: &CFString = unsafe {
         match color.primaries {
             ColorPrimaries::Bt709 => kCVImageBufferColorPrimaries_ITU_R_709_2,
             ColorPrimaries::Bt601 => kCVImageBufferColorPrimaries_SMPTE_C,
@@ -972,14 +1156,14 @@ fn set_video_toolbox_color(
             ColorPrimaries::DisplayP3 => kCVImageBufferColorPrimaries_P3_D65,
         }
     };
-    let transfer = unsafe {
+    let transfer: &CFString = unsafe {
         match color.transfer {
             TransferFunction::Sdr => kCVImageBufferTransferFunction_ITU_R_709_2,
             TransferFunction::Pq => kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
             TransferFunction::Hlg => kCVImageBufferTransferFunction_ITU_R_2100_HLG,
         }
     };
-    let matrix = match color.matrix {
+    let matrix: &CFString = match color.matrix {
         MatrixCoefficients::Bt601 => unsafe { kCVImageBufferYCbCrMatrix_ITU_R_601_4 },
         MatrixCoefficients::Bt709 => unsafe { kCVImageBufferYCbCrMatrix_ITU_R_709_2 },
         MatrixCoefficients::Bt2020NonConstantLuminance => unsafe {
@@ -992,21 +1176,25 @@ fn set_video_toolbox_color(
             ));
         }
     };
-    let session_ptr = ptr::from_ref(session).cast::<c_void>();
-    let properties = unsafe {
-        [
-            (kVTCompressionPropertyKey_ColorPrimaries, primaries),
-            (kVTCompressionPropertyKey_TransferFunction, transfer),
-            (kVTCompressionPropertyKey_YCbCrMatrix, matrix),
-        ]
-    };
-    for (property_key, property_value) in properties {
-        let status = unsafe { VTSessionSetProperty(session_ptr, property_key, property_value) };
-        if status != 0 {
-            return Err(CodecError::InitializationFailed(format!(
-                "VTSessionSetProperty color metadata failed: {status}"
-            )));
-        }
+    unsafe {
+        set_session_property(
+            session,
+            kVTCompressionPropertyKey_ColorPrimaries,
+            primaries.as_ref(),
+            "ColorPrimaries",
+        )?;
+        set_session_property(
+            session,
+            kVTCompressionPropertyKey_TransferFunction,
+            transfer.as_ref(),
+            "TransferFunction",
+        )?;
+        set_session_property(
+            session,
+            kVTCompressionPropertyKey_YCbCrMatrix,
+            matrix.as_ref(),
+            "YCbCrMatrix",
+        )?;
     }
     Ok(())
 }
@@ -1019,9 +1207,9 @@ struct DecoderContext {
 /// Apple `VideoToolbox` hardware decoder.
 pub struct AppleDecoder {
     codec: CodecType,
-    session: *mut c_void, // VTDecompressionSessionRef
+    session: *mut c_void,
     context: Arc<DecoderContext>,
-    format_desc: *const c_void, // CMVideoFormatDescriptionRef
+    format_desc: *const c_void,
 }
 
 impl fmt::Debug for AppleDecoder {
@@ -1032,13 +1220,12 @@ impl fmt::Debug for AppleDecoder {
     }
 }
 
-/// Zero-copy decoded frame backed by an `IOSurface` in NV12 or P010 format.
+/// Zero-copy decoded frame backed by an `IOSurface` and `CVPixelBuffer` in NV12 or P010 format.
 #[derive(Clone)]
 pub struct IOSurfaceFrame {
     /// The underlying `IOSurface`.
     pub surface: CFRetained<IOSurfaceRef>,
-    /// Retained Core Video buffer used for Metal texture-cache interop.
-    #[cfg(feature = "gpu")]
+    /// Retained Core Video buffer for zero-copy Metal and Core Video interop.
     pub pixel_buffer: CFRetained<CVPixelBuffer>,
     /// Frame width in pixels.
     pub width: u32,
@@ -1088,13 +1275,11 @@ unsafe extern "C-unwind" fn decode_callback(
         let surface_raw = CVPixelBufferGetIOSurface(image_buffer_ref);
         if !surface_raw.is_null() {
             let surface = CFRetained::retain(NonNull::new_unchecked(surface_raw.cast_mut()));
-            #[cfg(feature = "gpu")]
             let pixel_buffer = CFRetained::retain(NonNull::new_unchecked(image_buffer));
             let timestamp_ns = cm_time_to_timestamp_ns(presentation_time_stamp)
                 .expect("VideoToolbox returned a decoded frame without a valid non-negative PTS");
             let frame = IOSurfaceFrame {
                 surface,
-                #[cfg(feature = "gpu")]
                 pixel_buffer,
                 width,
                 height,
@@ -1110,26 +1295,20 @@ unsafe extern "C-unwind" fn decode_callback(
     }
 }
 
-fn cm_time_to_timestamp_ns(time: CMTime) -> Option<u64> {
-    let value = u128::try_from(time.value).ok()?;
-    let timescale = u128::try_from(time.timescale).ok()?;
-    if timescale == 0 {
-        return None;
-    }
-    let nanoseconds = value.checked_mul(1_000_000_000)? / timescale;
-    u64::try_from(nanoseconds).ok()
-}
-
 impl AppleDecoder {
-    /// Create a new Apple hardware decoder.
+    /// Create a new Apple hardware decoder from [`DecoderConfig`].
     #[allow(clippy::too_many_lines)]
-    pub fn new(
-        codec: CodecType,
-        config: Option<&[u8]>,
-        width: u32,
-        height: u32,
-    ) -> Result<Self, CodecError> {
-        let Some(config_bytes) = config else {
+    pub fn open(config: &DecoderConfig<'_>) -> Result<Self, CodecError> {
+        let codec = match config.codec {
+            crate::CodecType::H264 => CodecType::H264,
+            crate::CodecType::H265 => CodecType::H265,
+            crate::CodecType::Av1 => {
+                return Err(CodecError::Unsupported(
+                    "AV1 is not handled by Apple VideoToolbox decoder".into(),
+                ));
+            }
+        };
+        let Some(config_bytes) = config.codec_config else {
             return Err(CodecError::InitializationFailed(
                 "Codec config (hvcC/avcC) required".into(),
             ));
@@ -1202,8 +1381,8 @@ impl AppleDecoder {
             let status = CMVideoFormatDescriptionCreate(
                 kCFAllocatorDefault,
                 codec_type,
-                width.cast_signed(),
-                height.cast_signed(),
+                config.width.cast_signed(),
+                config.height.cast_signed(),
                 extensions,
                 &raw mut format_desc,
             );
@@ -1224,6 +1403,12 @@ impl AppleDecoder {
                 decompressionOutputCallback: Some(decode_callback),
                 decompressionOutputRefCon: Arc::as_ptr(&context) as *mut c_void,
             };
+
+            let decoder_spec = config.real_time.then(|| {
+                let key = kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder;
+                let val: &CFType = CFBoolean::new(true).as_ref();
+                CFDictionary::<CFString, CFType>::from_slices(&[key], &[val])
+            });
 
             let pixel_format: u32 = match output_layout {
                 DecodedPixelLayout::Nv12 => 0x3432_3076, // '420v'
@@ -1249,11 +1434,15 @@ impl AppleDecoder {
                 &raw const kCFTypeDictionaryValueCallBacks,
             );
 
+            let decoder_spec_ptr = decoder_spec.as_deref().map_or(ptr::null(), |dict| {
+                ptr::from_ref(dict.as_opaque()).cast::<c_void>()
+            });
+
             let mut session: *mut c_void = ptr::null_mut();
             let status = VTDecompressionSessionCreate(
                 kCFAllocatorDefault,
                 format_desc,
-                ptr::null(),
+                decoder_spec_ptr,
                 image_buffer_attrs,
                 ptr::from_ref(&callback_record),
                 &raw mut session,
@@ -1267,6 +1456,21 @@ impl AppleDecoder {
                 return Err(CodecError::InitializationFailed(format!(
                     "VTDecompressionSessionCreate failed: {status}"
                 )));
+            }
+
+            if config.real_time {
+                let vt_session = &*(session as *const VTSession);
+                if let Err(error) = set_session_property(
+                    vt_session,
+                    kVTDecompressionPropertyKey_RealTime,
+                    CFBoolean::new(true).as_ref(),
+                    "Decompression RealTime",
+                ) {
+                    VTDecompressionSessionInvalidate(session);
+                    CFRelease(session);
+                    CFRelease(format_desc);
+                    return Err(error);
+                }
             }
 
             Ok(Self {
@@ -1340,12 +1544,7 @@ impl AppleDecoder {
             }
 
             let mut sample_buffer: *mut CMSampleBuffer = ptr::null_mut();
-            let invalid_time = CMTime {
-                value: 0,
-                timescale: 0,
-                flags: objc2_core_media::CMTimeFlags(0),
-                epoch: 0,
-            };
+            let invalid_time = invalid_cm_time();
 
             let presentation_value =
                 i64::try_from(packet.presentation_time().as_nanos()).map_err(|_| {
@@ -1354,7 +1553,7 @@ impl AppleDecoder {
             let presentation_time = CMTime {
                 value: presentation_value,
                 timescale: 1_000_000_000,
-                flags: objc2_core_media::CMTimeFlags::Valid,
+                flags: CMTimeFlags::Valid,
                 epoch: 0,
             };
             let timing_info = CMSampleTimingInfo {
@@ -1444,57 +1643,34 @@ impl AppleDecoder {
     }
 }
 
-/// Open a hardware decoder for a crate-level codec type.
-pub fn open_decoder(
-    codec: crate::CodecType,
-    config: Option<&[u8]>,
-    width: u32,
-    height: u32,
-) -> Result<crate::DecoderInner, CodecError> {
-    let codec = match codec {
-        crate::CodecType::H264 => CodecType::H264,
-        crate::CodecType::H265 => CodecType::H265,
-        crate::CodecType::Av1 => unreachable!(),
-    };
-    AppleDecoder::new(codec, config, width, height).map(crate::DecoderInner::Apple)
+/// Open a hardware decoder for a crate-level [`DecoderConfig`].
+pub fn open_decoder(config: &DecoderConfig<'_>) -> Result<crate::DecoderInner, CodecError> {
+    AppleDecoder::open(config).map(crate::DecoderInner::Apple)
 }
 
-/// Open a hardware encoder for a crate-level codec type.
-pub fn open_encoder(
-    codec: crate::CodecType,
-    width: u32,
-    height: u32,
-    color: VideoColorInfo,
-) -> Result<crate::EncoderInner, CodecError> {
-    let codec = match codec {
-        crate::CodecType::H264 => CodecType::H264,
-        crate::CodecType::H265 => CodecType::H265,
-        crate::CodecType::Av1 => unreachable!(),
-    };
-    AppleEncoder::with_size(codec, width, height, color).map(crate::EncoderInner::Apple)
-}
-
-/// Open a 10-bit P010 hardware encoder for a crate-level codec type.
-pub fn open_p010_encoder(
-    codec: crate::CodecType,
-    width: u32,
-    height: u32,
-    color: VideoColorInfo,
-) -> Result<crate::EncoderInner, CodecError> {
-    let codec = match codec {
-        crate::CodecType::H264 => CodecType::H264,
-        crate::CodecType::H265 => CodecType::H265,
-        crate::CodecType::Av1 => unreachable!(),
-    };
-    AppleEncoder::with_size_p010(codec, width, height, color).map(crate::EncoderInner::Apple)
+/// Open a hardware encoder for a crate-level [`EncoderConfig`].
+pub fn open_encoder(config: &EncoderConfig) -> Result<crate::EncoderInner, CodecError> {
+    AppleEncoder::open(config).map(crate::EncoderInner::Apple)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AppleDecoder, AppleEncoder, CodecType, ColorPrimaries, ColorRange, DecodedPixelLayout,
+        AppleDecoder, AppleEncoder, CVPixelBuffer, CVPixelBufferCreate,
+        CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+        CVPixelBufferGetIOSurface, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+        CVPixelBufferUnlockBaseAddress, ColorPrimaries, ColorRange, DecodedPixelLayout,
         MatrixCoefficients, TransferFunction, VideoColorInfo, decoded_pixel_layout,
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     };
+    use crate::{
+        CodecType, DecodePacket, Decoder, DecoderConfig, EncodeFrameOptions, Encoder,
+        EncoderConfig, InputPixelFormat, LatencyMode,
+    };
+    use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
+    use objc2_core_video::kCVPixelBufferIOSurfacePropertiesKey;
+    use std::ptr::{self, NonNull};
+    use std::time::Duration;
 
     // Big Buck Bunny H.264 avcC from ffprobe.
     const AVC_CONFIG: &[u8] = &[
@@ -1503,9 +1679,93 @@ mod tests {
         0xC0, 0xF1, 0x83, 0x18, 0x46, 0x01, 0x00, 0x07, 0x68, 0xE8, 0x43, 0x87, 0x4B, 0x22, 0xC0,
     ];
 
+    fn synthetic_nv12(width: u32, height: u32, frame_idx: u8) -> Vec<u8> {
+        let y_len = (width * height) as usize;
+        let uv_len = y_len / 2;
+        let mut data = Vec::with_capacity(y_len + uv_len);
+        for y in 0..height {
+            for x in 0..width {
+                let offset = u8::try_from((x + y + u32::from(frame_idx) * 11) % 219)
+                    .expect("modulo 219 fits in u8");
+                data.push(16u8 + offset);
+            }
+        }
+        data.resize(y_len + uv_len, 128);
+        data
+    }
+
+    fn synthetic_p010(width: u32, height: u32) -> Vec<u8> {
+        let y_count = (width * height) as usize;
+        let uv_count = y_count / 2;
+        let mut p010 = Vec::with_capacity((y_count + uv_count) * 2);
+        // Limited-range 10-bit mid-bright luma (code 600 << 6) and neutral chroma (512 << 6).
+        for _ in 0..y_count {
+            p010.extend_from_slice(&(600_u16 << 6).to_le_bytes());
+        }
+        for _ in 0..uv_count {
+            p010.extend_from_slice(&(512_u16 << 6).to_le_bytes());
+        }
+        p010
+    }
+
+    fn create_iosurface_backed_nv12_pixel_buffer(
+        width: u32,
+        height: u32,
+        frame_idx: u8,
+    ) -> CFRetained<CVPixelBuffer> {
+        let nv12 = synthetic_nv12(width, height, frame_idx);
+        let empty_dict = CFDictionary::<CFString, CFType>::empty();
+        let attrs = CFDictionary::<CFString, CFType>::from_slices(
+            &[unsafe { kCVPixelBufferIOSurfacePropertiesKey }],
+            &[empty_dict.as_ref()],
+        );
+        let mut pb_ptr: *mut CVPixelBuffer = ptr::null_mut();
+        let pb = unsafe {
+            let status = CVPixelBufferCreate(
+                None,
+                width as usize,
+                height as usize,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                Some(attrs.as_opaque()),
+                NonNull::from(&mut pb_ptr),
+            );
+            assert_eq!(status, 0, "CVPixelBufferCreate failed: {status}");
+            CFRetained::from_raw(NonNull::new(pb_ptr).expect("non-null CVPixelBuffer"))
+        };
+        let row_bytes = width as usize;
+        let y_size = row_bytes * height as usize;
+        unsafe {
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&pb, CVPixelBufferLockFlags(0)),
+                0
+            );
+            let y_base = CVPixelBufferGetBaseAddressOfPlane(&pb, 0);
+            let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&pb, 0);
+            for row in 0..height as usize {
+                ptr::copy_nonoverlapping(
+                    nv12.as_ptr().add(row * row_bytes),
+                    y_base.cast::<u8>().add(row * y_stride),
+                    row_bytes,
+                );
+            }
+            let uv_base = CVPixelBufferGetBaseAddressOfPlane(&pb, 1);
+            let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&pb, 1);
+            for row in 0..(height as usize / 2) {
+                ptr::copy_nonoverlapping(
+                    nv12.as_ptr().add(y_size + row * row_bytes),
+                    uv_base.cast::<u8>().add(row * uv_stride),
+                    row_bytes,
+                );
+            }
+            CVPixelBufferUnlockBaseAddress(&pb, CVPixelBufferLockFlags(0));
+        }
+        pb
+    }
+
     #[test]
     fn decoder_init_h264_smoke() {
-        let decoder = AppleDecoder::new(CodecType::H264, Some(AVC_CONFIG), 1280, 720);
+        let config = DecoderConfig::new(CodecType::H264, 1280, 720).codec_config(AVC_CONFIG);
+        let decoder = AppleDecoder::open(&config);
         assert!(decoder.is_ok(), "decoder init failed: {decoder:?}");
     }
 
@@ -1520,35 +1780,241 @@ mod tests {
             dolby_vision: false,
         };
         assert!(
-            AppleEncoder::with_size_p010(CodecType::H264, 160, 120, color).is_err(),
+            AppleEncoder::open(
+                &EncoderConfig::new(CodecType::H264, 160, 120)
+                    .pixel_format(InputPixelFormat::P010)
+                    .color(color),
+            )
+            .is_err(),
             "H.264 must reject 10-bit P010"
         );
-        let mut encoder = AppleEncoder::with_size_p010(CodecType::H265, 160, 120, color)
-            .expect("macOS VideoToolbox must open 10-bit HEVC Main10 encoder");
-        let y_count = 160 * 120;
-        let uv_count = y_count / 2;
-        let mut p010 = Vec::with_capacity((y_count + uv_count) * 2);
-        // Limited-range 10-bit mid-bright luma (code 600 << 6) and neutral chroma (512 << 6).
-        for _ in 0..y_count {
-            p010.extend_from_slice(&(600_u16 << 6).to_le_bytes());
-        }
-        for _ in 0..uv_count {
-            p010.extend_from_slice(&(512_u16 << 6).to_le_bytes());
-        }
-        let packet = encoder
-            .encode_p010(&p010)
+        let mut encoder = Encoder::open(
+            EncoderConfig::new(CodecType::H265, 160, 120)
+                .pixel_format(InputPixelFormat::P010)
+                .color(color),
+        )
+        .expect("macOS VideoToolbox must open 10-bit HEVC Main10 encoder");
+        let p010 = synthetic_p010(160, 120);
+        let packets = encoder
+            .encode_p010(&p010, EncodeFrameOptions::default())
             .expect("encode 10-bit P010 frame");
         assert!(
-            !packet.is_empty(),
+            !packets.is_empty() && !packets[0].data.is_empty(),
             "encoded HEVC Main10 packet must be non-empty"
         );
+        assert!(
+            packets[0].is_keyframe,
+            "first encoded packet must be a keyframe"
+        );
         let config = encoder
-            .get_codec_config()
+            .codec_config()
             .expect("VideoToolbox must emit hvcC configuration");
         assert_eq!(
             decoded_pixel_layout(true, Some(&config)).expect("parse Main10 hvcC"),
             DecodedPixelLayout::P010,
             "hvcC must declare 10-bit luma/chroma (Main10)"
+        );
+    }
+
+    #[test]
+    fn low_latency_hevc_force_keyframe_set_bitrate_and_realtime_decode_zero_copy() {
+        let width = 320;
+        let height = 240;
+        let config = EncoderConfig::new(CodecType::H265, width, height)
+            .latency_mode(LatencyMode::LowLatency)
+            .bitrate(2_000_000)
+            .frame_rate(60);
+        let mut encoder = Encoder::open(config).expect("open LowLatency HEVC encoder");
+
+        let mut all_packets = Vec::new();
+        for idx in 0..5u8 {
+            let nv12 = synthetic_nv12(width, height, idx);
+            let pts = Duration::from_millis(u64::from(idx) * 16);
+            let opts = EncodeFrameOptions {
+                pts: Some(pts),
+                duration: Some(Duration::from_millis(16)),
+                force_keyframe: idx == 3,
+            };
+            if idx == 2 {
+                encoder
+                    .set_bitrate(4_000_000)
+                    .expect("dynamic set_bitrate must succeed on VideoToolbox");
+            }
+            let packets = encoder
+                .encode_nv12(&nv12, opts)
+                .expect("low-latency encode frame");
+            assert_eq!(
+                packets.len(),
+                1,
+                "LowLatency must emit one packet immediately per frame"
+            );
+            let pkt = &packets[0];
+            assert_ne!(pkt.data, [] as [u8; 0]);
+            assert_eq!(pkt.pts, pts);
+            assert_eq!(pkt.dts, pts);
+            if idx == 0 || idx == 3 {
+                assert!(
+                    pkt.is_keyframe,
+                    "frame {idx} must be a keyframe (first or forced)"
+                );
+            } else {
+                assert!(
+                    !pkt.is_keyframe,
+                    "frame {idx} in endless GOP must be a P-frame"
+                );
+            }
+            all_packets.extend(packets);
+        }
+
+        let hvcc = encoder
+            .codec_config()
+            .expect("LowLatency HEVC must expose hvcC");
+        let mut decoder = Decoder::open(
+            DecoderConfig::new(CodecType::H265, width, height)
+                .codec_config(&hvcc)
+                .real_time(true),
+        )
+        .expect("open real_time VideoToolbox HEVC decoder");
+
+        let mut decoded_count = 0usize;
+        for pkt in &all_packets {
+            for frame in decoder.decode(DecodePacket::new(&pkt.data, pkt.pts)) {
+                let frame = frame.expect("decode low-latency HEVC packet");
+                assert_eq!(frame.width(), width);
+                assert_eq!(frame.height(), height);
+                assert_eq!(frame.timestamp(), pkt.pts);
+                assert!(
+                    frame.cv_pixel_buffer().is_some(),
+                    "Apple hardware decoded frame must expose CVPixelBuffer"
+                );
+                assert!(
+                    frame.io_surface().is_some(),
+                    "Apple hardware decoded frame must expose IOSurface"
+                );
+                decoded_count += 1;
+            }
+        }
+        for frame in decoder.drain() {
+            let _ = frame.expect("drain real_time decoder");
+            decoded_count += 1;
+        }
+        assert_eq!(decoded_count, all_packets.len());
+    }
+
+    #[test]
+    fn zero_copy_encode_pixel_buffer_and_io_surface() {
+        let width = 320;
+        let height = 240;
+        let mut encoder = Encoder::open(
+            EncoderConfig::new(CodecType::H265, width, height)
+                .latency_mode(LatencyMode::LowLatency)
+                .bitrate(2_000_000)
+                .frame_rate(60),
+        )
+        .expect("open HEVC encoder for zero-copy input");
+
+        let pb0 = create_iosurface_backed_nv12_pixel_buffer(width, height, 0);
+        let packets0 = encoder
+            .encode_pixel_buffer(
+                &pb0,
+                EncodeFrameOptions {
+                    pts: Some(Duration::ZERO),
+                    duration: Some(Duration::from_millis(16)),
+                    force_keyframe: false,
+                },
+            )
+            .expect("encode CVPixelBuffer");
+        assert_eq!(packets0.len(), 1);
+        assert!(packets0[0].is_keyframe);
+        assert_ne!(packets0[0].data, [] as [u8; 0]);
+
+        let pb1 = create_iosurface_backed_nv12_pixel_buffer(width, height, 1);
+        let surface_ptr = unsafe { CVPixelBufferGetIOSurface(&raw const *pb1) };
+        assert!(
+            !surface_ptr.is_null(),
+            "pixel buffer must have backing IOSurface"
+        );
+        let surface_ref = unsafe { &*surface_ptr };
+        let packets1 = encoder
+            .encode_io_surface(
+                surface_ref,
+                EncodeFrameOptions {
+                    pts: Some(Duration::from_millis(16)),
+                    duration: Some(Duration::from_millis(16)),
+                    force_keyframe: false,
+                },
+            )
+            .expect("encode IOSurfaceRef");
+        assert_eq!(packets1.len(), 1);
+        assert!(!packets1[0].is_keyframe);
+        assert_eq!(packets1[0].pts, Duration::from_millis(16));
+        assert_ne!(packets1[0].data, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn low_latency_h264_and_ltr_and_flush() {
+        let width = 320;
+        let height = 240;
+        let mut encoder = Encoder::open(
+            EncoderConfig::new(CodecType::H264, width, height)
+                .latency_mode(LatencyMode::LowLatency)
+                .bitrate(1_500_000)
+                .frame_rate(30)
+                .keyframe_interval(4)
+                .enable_ltr(true),
+        )
+        .expect("open LowLatency H.264 encoder with LTR");
+
+        for idx in 0..5u8 {
+            let nv12 = synthetic_nv12(width, height, idx);
+            let packets = encoder
+                .encode_nv12(&nv12, EncodeFrameOptions::default())
+                .expect("encode LowLatency H.264 frame");
+            assert_eq!(packets.len(), 1);
+            assert_ne!(packets[0].data, [] as [u8; 0]);
+            if idx == 0 {
+                assert!(packets[0].is_keyframe);
+            }
+        }
+        assert!(encoder.codec_config().is_some(), "H.264 must emit avcC");
+        let tail = encoder.flush().expect("flush H.264 encoder");
+        assert_eq!(tail, Vec::new());
+    }
+
+    #[test]
+    fn low_latency_p010_hevc_main10_and_config_fallback_bit_depth() {
+        let width = 320;
+        let height = 240;
+        let color = VideoColorInfo {
+            primaries: ColorPrimaries::Bt2020,
+            transfer: TransferFunction::Pq,
+            matrix: MatrixCoefficients::Bt2020NonConstantLuminance,
+            range: ColorRange::Limited,
+            content_light_level: None,
+            dolby_vision: false,
+        };
+        let mut encoder = Encoder::open(
+            EncoderConfig::new(CodecType::H265, width, height)
+                .pixel_format(InputPixelFormat::P010)
+                .color(color)
+                .latency_mode(LatencyMode::LowLatency)
+                .bitrate(4_000_000)
+                .frame_rate(60),
+        )
+        .expect("open LowLatency P010 HEVC Main10 encoder");
+
+        let p010 = synthetic_p010(width, height);
+        let packets = encoder
+            .encode_p010(&p010, EncodeFrameOptions::default())
+            .expect("encode LowLatency P010 frame");
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].is_keyframe);
+        let hvcc = encoder
+            .codec_config()
+            .expect("LowLatency P010 HEVC must emit hvcC");
+        assert_eq!(
+            decoded_pixel_layout(true, Some(&hvcc)).expect("parse Main10 hvcC"),
+            DecodedPixelLayout::P010
         );
     }
 }

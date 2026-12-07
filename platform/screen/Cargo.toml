@@ -90,7 +90,7 @@ objc2-foundation = { workspace = true, features = ["NSData"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { version = "0.2", optional = true }
-objc2-core-graphics = { workspace = true, features = ["CGWindow"] }
+objc2-core-graphics = { workspace = true, features = ["CGColorSpace", "CGWindow"] }
 objc2-core-image = { workspace = true, optional = true, features = [
     "CIContext", "CIImage", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-video",
 ] }

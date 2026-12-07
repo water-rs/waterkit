@@ -106,7 +106,7 @@ async fn harness() -> Harness {
     let (into_device, from_device) = mpsc::channel(16);
     let (to_device, out_of_device) = mpsc::channel(16);
     let established = Arc::default();
-    let path = waterkit_system::connectivity_changes()
+    let path = std::pin::pin!(waterkit_system::connectivity_changes())
         .next()
         .await
         .expect("an initial connectivity snapshot")

@@ -8792,6 +8792,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "waterkit-vpn"
+version = "0.3.0"
+dependencies = [
+ "futures",
+ "ipnet",
+ "jni",
+ "serde",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "waterkit-core",
+ "waterkit-system",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "waterkit-wallet"
 version = "0.3.0"
 dependencies = [

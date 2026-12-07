@@ -1,0 +1,34 @@
+[package]
+name = "waterkit-vpn"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+description = "Cross-platform VPN tunnels: the platform host for app-supplied protocols"
+keywords = ["vpn", "tunnel", "wireguard", "network-extension", "vpnservice"]
+categories = ["network-programming", "os"]
+
+[lints]
+workspace = true
+
+[dependencies]
+futures = { workspace = true, default-features = false, features = ["std"] }
+ipnet = { version = "2.12", default-features = false, features = ["std", "serde"] }
+serde.workspace = true
+socket2 = { version = "0.6", default-features = false, features = ["all"] }
+thiserror.workspace = true
+tokio = { workspace = true, default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tracing.workspace = true
+waterkit-core = { workspace = true, features = ["serde"] }
+waterkit-system.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "test-util"] }

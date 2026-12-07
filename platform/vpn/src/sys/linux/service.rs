@@ -1,0 +1,256 @@
+//! The systemd service: it listens on a control socket in its runtime
+//! directory, authorizes each client through polkit, and runs one tunnel at
+//! a time on the shared host.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use futures::{Stream, StreamExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, watch};
+
+use super::platform::LinuxPlatform;
+use crate::control::{Event, Request};
+use crate::host::{Counters, HostEvent, Report};
+use crate::{Disconnect, TunnelError, VpnStatus};
+
+/// The service name the crate declares in
+/// `[[package.metadata.waterui.service]]`; the runtime directory and the
+/// polkit action are named `<bundle id>.vpn` after it.
+pub(crate) const SERVICE_NAME: &str = "vpn";
+
+/// The control socket's name inside the runtime directory.
+pub(crate) const SOCKET_NAME: &str = "control.sock";
+
+/// The app's bundle identifier, which `water` exposes to every crate it
+/// builds.
+pub(crate) fn bundle_id() -> Result<&'static str, String> {
+    option_env!("WATERUI_BUNDLE_ID").ok_or_else(|| {
+        "waterkit-vpn was built outside `water`, which supplies WATERUI_BUNDLE_ID".to_owned()
+    })
+}
+
+/// A protocol shape the service runs: [`Tunnel`](crate::Tunnel) or
+/// [`Datagram`](crate::Datagram).
+pub trait Shape: Send + 'static {
+    /// The protocol's config.
+    type Config: serde::de::DeserializeOwned + Send + Sync + 'static;
+
+    /// Runs one tunnel until it stops.
+    fn run(
+        config: &Self::Config,
+        platform: &mut LinuxPlatform,
+        events: &mut (dyn Stream<Item = HostEvent> + Unpin + Send),
+        report: &Report,
+    ) -> impl std::future::Future<Output = Disconnect> + Send;
+}
+
+/// What the supervisor is asked to do.
+enum Command {
+    Connect(serde_json::Value, Option<Vec<u8>>),
+    Disconnect,
+}
+
+/// Runs the service; the exit status `export!`'s entry returns.
+pub fn main<S: Shape>() -> i32 {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            tracing::error!(%error, "the VPN service could not start its runtime");
+            return 1;
+        }
+    };
+    match runtime.block_on(serve::<S>()) {
+        Ok(()) => 0,
+        Err(error) => {
+            tracing::error!(%error, "the VPN service stopped");
+            1
+        }
+    }
+}
+
+async fn serve<S: Shape>() -> Result<(), String> {
+    let action = format!("{}.{SERVICE_NAME}", bundle_id()?);
+    let directory = std::env::var_os("RUNTIME_DIRECTORY")
+        .map(PathBuf::from)
+        .ok_or(
+            "RUNTIME_DIRECTORY is unset: the service runs under the unit its package installs",
+        )?;
+    let socket = directory.join(SOCKET_NAME);
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).map_err(|error| error.to_string())?;
+    // Every local user may connect; polkit decides what each may do.
+    std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o666))
+        .map_err(|error| error.to_string())?;
+    let bus = zbus::Connection::system()
+        .await
+        .map_err(|error| error.to_string())?;
+    let (status, _) = watch::channel(VpnStatus::Disconnected(None));
+    let counters = Arc::new(Counters::default());
+    let (commands, commands_rx) = mpsc::unbounded_channel();
+    tokio::spawn(supervise::<S>(
+        commands_rx,
+        status.clone(),
+        Arc::clone(&counters),
+    ));
+    loop {
+        let (stream, _) = listener.accept().await.map_err(|error| error.to_string())?;
+        tokio::spawn(client(
+            stream,
+            bus.clone(),
+            action.clone(),
+            commands.clone(),
+            status.subscribe(),
+            Arc::clone(&counters),
+        ));
+    }
+}
+
+/// Runs one tunnel at a time: a connect replaces the running tunnel.
+async fn supervise<S: Shape>(
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    status: watch::Sender<VpnStatus>,
+    counters: Arc<Counters>,
+) {
+    let mut running: Option<(
+        mpsc::UnboundedSender<HostEvent>,
+        tokio::task::JoinHandle<()>,
+    )> = None;
+    while let Some(command) = commands.recv().await {
+        if let Some((stop, task)) = running.take() {
+            let _ = stop.send(HostEvent::Stop(Disconnect::User));
+            let _ = task.await;
+        }
+        let Command::Connect(config, secret) = command else {
+            continue;
+        };
+        let config: S::Config = match serde_json::from_value(config) {
+            Ok(config) => config,
+            Err(error) => {
+                status.send_replace(VpnStatus::Disconnected(Some(Disconnect::Failed(
+                    TunnelError::Config(error.to_string()),
+                ))));
+                continue;
+            }
+        };
+        let (events, events_rx) = mpsc::unbounded_channel();
+        let report = Report {
+            status: status.clone(),
+            counters: Arc::clone(&counters),
+        };
+        let task = tokio::spawn(run_one::<S>(config, secret, events_rx, report));
+        running = Some((events, task));
+    }
+}
+
+async fn run_one<S: Shape>(
+    config: S::Config,
+    secret: Option<Vec<u8>>,
+    stop: mpsc::UnboundedReceiver<HostEvent>,
+    report: Report,
+) {
+    let mut changes = Box::pin(waterkit_system::connectivity_changes());
+    let path = match changes.next().await {
+        Some(Ok(path)) => path,
+        Some(Err(error)) => {
+            return finish(
+                &report,
+                Disconnect::Failed(TunnelError::Platform(error.to_string())),
+            );
+        }
+        None => return finish(&report, Disconnect::System),
+    };
+    let mut platform = match LinuxPlatform::new(path, secret).await {
+        Ok(platform) => platform,
+        Err(error) => return finish(&report, Disconnect::Failed(error)),
+    };
+    let stop = futures::stream::poll_fn({
+        let mut stop = stop;
+        move |cx| stop.poll_recv(cx)
+    });
+    let paths =
+        changes.filter_map(|change| async move { change.ok().map(|_| HostEvent::PathChanged) });
+    let mut events = futures::stream::select(stop, paths);
+    let reason = S::run(&config, &mut platform, &mut events, &report).await;
+    platform.teardown().await;
+    finish(&report, reason);
+}
+
+fn finish(report: &Report, reason: Disconnect) {
+    report
+        .status
+        .send_replace(VpnStatus::Disconnected(Some(reason)));
+}
+
+async fn send(stream: &mut tokio::net::unix::OwnedWriteHalf, event: &Event) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(event).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    stream.write_all(&line).await
+}
+
+/// Serves one control client: forwards every status change, and carries
+/// out its requests once polkit allows them.
+async fn client(
+    stream: UnixStream,
+    bus: zbus::Connection,
+    action: String,
+    commands: mpsc::UnboundedSender<Command>,
+    mut status: watch::Receiver<VpnStatus>,
+    counters: Arc<Counters>,
+) {
+    let credentials = match stream.peer_cred() {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            tracing::warn!(%error, "a control client has no credentials");
+            return;
+        }
+    };
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let current = status.borrow_and_update().clone();
+    if send(&mut write, &Event::Status(current)).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            changed = status.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let current = status.borrow_and_update().clone();
+                if send(&mut write, &Event::Status(current)).await.is_err() {
+                    return;
+                }
+            }
+            line = lines.next_line() => {
+                let Ok(Some(line)) = line else { return };
+                let answer = match serde_json::from_str::<Request>(&line) {
+                    Ok(Request::Traffic) => Event::Traffic(counters.traffic()),
+                    Ok(request) => {
+                        let Some(pid) = credentials.pid() else { return };
+                        match super::polkit::authorized(&bus, &action, pid, credentials.uid()).await {
+                            Ok(true) => {
+                                let command = match request {
+                                    Request::Connect { config, secret, .. } => Command::Connect(config, secret),
+                                    Request::Disconnect | Request::Traffic => Command::Disconnect,
+                                };
+                                let _ = commands.send(command);
+                                Event::Done
+                            }
+                            Ok(false) => Event::Refused(format!("polkit denied `{action}`")),
+                            Err(error) => Event::Refused(format!("polkit failed: {error}")),
+                        }
+                    }
+                    Err(error) => Event::Refused(format!("malformed request: {error}")),
+                };
+                if send(&mut write, &answer).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}

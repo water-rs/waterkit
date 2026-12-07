@@ -1127,7 +1127,7 @@ const RECORDERS: &[Recorder] = &[
     #[cfg(feature = "system")]
     |h| {
         h.runtime
-            .block_on(record_android_system(&mut h.report, h.interactive))
+            .block_on(record_android_system(&mut h.report, h.interactive));
     },
     #[cfg(feature = "background")]
     |h| record_android_background(&mut h.report),

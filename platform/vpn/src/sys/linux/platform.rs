@@ -256,24 +256,27 @@ impl LinuxPlatform {
     }
 
     async fn flush_table(&self) -> Result<(), TunnelError> {
-        for version in [rtnetlink::IpVersion::V4, rtnetlink::IpVersion::V6] {
-            let mut routes = self
-                .netlink
-                .route()
-                .get(
-                    RouteMessageBuilder::<IpAddr>::new()
-                        .table_id(TUNNEL_TABLE)
-                        .build_for(version),
-                )
-                .execute();
+        let filters = [
+            RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+                .table_id(TUNNEL_TABLE)
+                .build(),
+            RouteMessageBuilder::<std::net::Ipv6Addr>::new()
+                .table_id(TUNNEL_TABLE)
+                .build(),
+        ];
+        for filter in filters {
+            let mut routes = self.netlink.route().get(filter).execute();
+            let mut ours = Vec::new();
             while let Some(route) = routes
                 .try_next()
                 .await
                 .map_err(|error| platform_error("listing tunnel routes", error))?
             {
-                if route_table(&route) != Some(TUNNEL_TABLE) {
-                    continue;
+                if route_table(&route) == Some(TUNNEL_TABLE) {
+                    ours.push(route);
                 }
+            }
+            for route in ours {
                 self.netlink
                     .route()
                     .del(route)
@@ -289,24 +292,27 @@ impl LinuxPlatform {
     /// the main table is consulted first for everything but its default
     /// route, so local and LAN routes keep working.
     async fn add_rules(&self) -> Result<(), TunnelError> {
-        let rule = |request: rtnetlink::RuleAddRequest| async move {
-            request
-                .execute()
-                .await
-                .map_err(|error| platform_error("adding a routing rule", error))
-        };
-        rule(
-            self.netlink
-                .rule()
-                .add()
-                .v4()
+        use rtnetlink::packet_route::rule::RuleFlags;
+        for v6 in [false, true] {
+            let rule = self.netlink.rule().add();
+            let mut unmarked = rule
+                .clone()
                 .priority(RULE_PRIORITY + 1)
                 .table_id(TUNNEL_TABLE)
-                .fw_mark(TUNNEL_BYPASS_MARK)
-                .invert()
-                .into(),
-        )
-        .await?;
+                .fw_mark(TUNNEL_BYPASS_MARK);
+            unmarked.message_mut().header.flags |= RuleFlags::Invert;
+            // 254 is the kernel's `main` table (`RT_TABLE_MAIN`, `linux/rtnetlink.h`).
+            let mut main = rule.priority(RULE_PRIORITY).table_id(254);
+            main.message_mut()
+                .attributes
+                .push(rtnetlink::packet_route::rule::RuleAttribute::SuppressPrefixLen(0));
+            let result = if v6 {
+                futures::future::try_join(unmarked.v6().execute(), main.v6().execute()).await
+            } else {
+                futures::future::try_join(unmarked.v4().execute(), main.v4().execute()).await
+            };
+            result.map_err(|error| platform_error("adding a routing rule", error))?;
+        }
         Ok(())
     }
 }

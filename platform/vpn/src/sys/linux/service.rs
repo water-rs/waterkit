@@ -41,7 +41,7 @@ pub trait Shape: Send + 'static {
     fn run(
         config: &Self::Config,
         platform: &mut LinuxPlatform,
-        events: &mut (dyn Stream<Item = HostEvent> + Unpin + Send),
+        events: &mut (impl Stream<Item = HostEvent> + Unpin + Send),
         report: &Report,
     ) -> impl std::future::Future<Output = Disconnect> + Send;
 }

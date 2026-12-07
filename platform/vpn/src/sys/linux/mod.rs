@@ -54,7 +54,7 @@ impl<T: crate::Tunnel> service::Shape for AsTunnel<T> {
     async fn run(
         config: &T::Config,
         platform: &mut platform::LinuxPlatform,
-        events: &mut (dyn futures::Stream<Item = crate::host::HostEvent> + Unpin + Send),
+        events: &mut (impl futures::Stream<Item = crate::host::HostEvent> + Unpin + Send),
         report: &crate::host::Report,
     ) -> crate::Disconnect {
         crate::host::run_tunnel::<T, _>(config, platform, events, report).await
@@ -67,7 +67,7 @@ impl<D: crate::Datagram> service::Shape for AsDatagram<D> {
     async fn run(
         config: &D::Config,
         platform: &mut platform::LinuxPlatform,
-        events: &mut (dyn futures::Stream<Item = crate::host::HostEvent> + Unpin + Send),
+        events: &mut (impl futures::Stream<Item = crate::host::HostEvent> + Unpin + Send),
         report: &crate::host::Report,
     ) -> crate::Disconnect {
         crate::host::run_datagram::<D, _>(config, platform, events, report).await

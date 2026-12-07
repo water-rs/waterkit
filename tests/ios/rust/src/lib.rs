@@ -494,6 +494,58 @@ async fn record_secret(report: &mut TestReport) {
             format!("secret delete failed: {error}"),
         )),
     }
+    record_secret_access_group(report).await;
+}
+
+/// Round-trips a secret through the app's entitled access group and checks
+/// that a group outside the entitlement is refused.
+#[cfg(feature = "secret")]
+async fn record_secret_access_group(report: &mut TestReport) {
+    use waterkit::secret::SecretError;
+    use waterkit::secret::apple::AccessGroup;
+
+    // `waterkit-test ios` passes the App ID prefix the app is signed with
+    // through `xcodebuild`'s `TEST_RUNNER_` environment forwarding.
+    let prefix = std::env::var("WATERKIT_TEST_APP_ID_PREFIX")
+        .expect("waterkit-test ios sets WATERKIT_TEST_APP_ID_PREFIX");
+    let shared = AccessGroup::new(format!("{prefix}.com.waterkit.test.shared"))
+        .expect("the group name is not empty");
+    let round_trip = async {
+        shared
+            .set("waterkit", "ios_group_test", "group-secret")
+            .await?;
+        let value = shared.get("waterkit", "ios_group_test").await?;
+        shared.delete("waterkit", "ios_group_test").await?;
+        let after_delete = shared.get("waterkit", "ios_group_test").await;
+        Ok::<_, SecretError>((value, after_delete))
+    };
+    report.push(match round_trip.await {
+        Ok((value, Err(SecretError::NotFound))) if value == "group-secret" => {
+            TestCase::passed_with_message("secret.access_group", shared.name().to_owned())
+        }
+        Ok((value, after_delete)) => TestCase::failed(
+            "secret.access_group",
+            format!("read {value:?}; after delete: {after_delete:?}"),
+        ),
+        Err(error) => TestCase::failed("secret.access_group", error.to_string()),
+    });
+
+    let unshared = AccessGroup::new(format!("{prefix}.com.waterkit.test.unshared"))
+        .expect("the group name is not empty");
+    report.push(
+        match unshared
+            .set("waterkit", "ios_group_test", "group-secret")
+            .await
+        {
+            Err(SecretError::PermissionDenied) => {
+                TestCase::passed("secret.access_group_unentitled")
+            }
+            other => TestCase::failed(
+                "secret.access_group_unentitled",
+                format!("expected PermissionDenied, got {other:?}"),
+            ),
+        },
+    );
 }
 
 #[cfg(feature = "system")]

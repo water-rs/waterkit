@@ -45,3 +45,26 @@ async fn manage_secrets() {
     let _ = token;
 }
 ```
+
+## Sharing secrets with app extensions (Apple)
+
+An app and its extensions, such as a Network Extension packet tunnel provider
+or a widget, run in separate processes. They share Keychain items through an
+access group that every one of them is signed with in its
+`keychain-access-groups` entitlement:
+
+```rust
+use waterkit_secret::apple::AccessGroup;
+
+async fn share_token() -> Result<(), waterkit_secret::SecretError> {
+    let group = AccessGroup::new("TEAMID.com.myapp.shared")?;
+    group.set("com.myapp.vpn", "token", "secret_value_123").await?;
+    let token = group.get("com.myapp.vpn", "token").await?;
+    let _ = token;
+    Ok(())
+}
+```
+
+A group the process is not entitled to fails with
+`SecretError::PermissionDenied`. On macOS the group's items live in the
+data-protection keychain, the only macOS keychain with access groups.

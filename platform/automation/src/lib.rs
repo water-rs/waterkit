@@ -238,7 +238,10 @@ mod window;
 #[cfg(target_os = "macos")]
 pub use accessibility::FocusReport;
 #[cfg(target_os = "macos")]
-pub use display::{BackingScale, DisplayHost, VirtualDisplay, VirtualDisplayConfig};
+pub use display::{
+    BackingScale, DisplayHost, DynamicRange, VirtualDisplay, VirtualDisplayConfig,
+    VirtualDisplayMode,
+};
 #[cfg(target_os = "macos")]
 pub use element::{Element, ElementRef, Elements, Frame, ParseElementRefError, SkippedRead};
 #[cfg(target_os = "macos")]

@@ -195,6 +195,10 @@ impl futures::Stream for Watch {
     }
 }
 
+#[expect(
+    clippy::unused_async,
+    reason = "follow takes the watch as a future, the shape Linux needs for its bus connection"
+)]
 async fn watch() -> Result<Watch, SystemError> {
     with_android_context(|env, context| {
         let (channel, signals) = NativeChannel::<String>::new(env)?;

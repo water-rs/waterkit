@@ -131,12 +131,12 @@ impl kernel::KernelFiles for SystemFiles {
     }
 }
 
-/// rtnetlink multicast groups (`RTMGRP_*`, linux/rtnetlink.h): links,
+/// rtnetlink multicast groups (`RTMGRP_*`, `linux/rtnetlink.h`): links,
 /// IPv4 and IPv6 addresses, and IPv4 and IPv6 routes.
 const RTNETLINK_GROUPS: u32 = 0x1 | 0x10 | 0x40 | 0x100 | 0x400;
 
 /// Signals sent whenever the network state the active source reads changes:
-/// NetworkManager's properties, or the kernel's links, addresses and routes.
+/// `NetworkManager`'s properties, or the kernel's links, addresses and routes.
 pub async fn watch()
 -> Result<impl futures::Stream<Item = Result<(), SystemError>> + Send + 'static, SystemError> {
     use futures::StreamExt as _;
@@ -195,10 +195,10 @@ fn kernel_watch()
         let mut message = [0_u8; 4096];
         let read = socket
             .read_with(|fd| match rustix::io::read(fd, &mut message) {
-                Ok(_) => Ok(()),
-                // The kernel dropped notifications because they arrived faster
-                // than they were read: the state changed all the same.
-                Err(rustix::io::Errno::NOBUFS) => Ok(()),
+                // `NOBUFS`: the kernel dropped notifications because they
+                // arrived faster than they were read; the state changed all
+                // the same.
+                Ok(_) | Err(rustix::io::Errno::NOBUFS) => Ok(()),
                 Err(error) => Err(io::Error::from(error)),
             })
             .await

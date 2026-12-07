@@ -13,7 +13,12 @@ use sysinfo::{
     Components, CpuRefreshKind, MINIMUM_CPU_UPDATE_INTERVAL, MemoryRefreshKind, RefreshKind, System,
 };
 
-pub async fn connectivity() -> Result<ConnectivityInfo, SystemError> {
+pub fn connectivity_changes()
+-> impl futures::Stream<Item = Result<ConnectivityInfo, SystemError>> + Send + 'static {
+    super::follow::follow(os::watch(), connectivity)
+}
+
+async fn connectivity() -> Result<ConnectivityInfo, SystemError> {
     let transport = os::transport().await?;
     Ok(ConnectivityInfo::new(
         transport,

@@ -13,6 +13,14 @@ mod desktop;
 
 #[cfg(any(test, target_os = "windows", target_os = "linux"))]
 mod network;
+
+#[cfg(any(
+    test,
+    target_os = "android",
+    target_os = "windows",
+    target_os = "linux"
+))]
+mod follow;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use desktop::*;
 
@@ -32,11 +40,8 @@ compile_error!("waterkit-system supports only macOS, iOS, Android, Windows, and 
     target_os = "windows",
     target_os = "linux"
 )))]
-#[expect(
-    clippy::unused_async,
-    reason = "the public signature is async on every platform; this one resolves synchronously"
-)]
-pub(crate) async fn connectivity() -> Result<crate::ConnectivityInfo, crate::SystemError> {
+pub(crate) fn connectivity_changes()
+-> futures::stream::Empty<Result<crate::ConnectivityInfo, crate::SystemError>> {
     panic!("waterkit-system supports only macOS, iOS, Android, Windows, and Linux.")
 }
 

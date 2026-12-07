@@ -109,7 +109,10 @@ written justification.
 ### Reactive surface
 - "Continuous state" (current value + future updates) returns
   `Subscribed<T>` (e.g. `screen::brightness()`,
-  `system::connectivity()`, `regional::current()`).
+  `system::connectivity().current()`, `regional::current()`). A
+  background consumer with no home-thread executor gets the same values
+  as a `Send` stream (`system::connectivity_changes()`), because
+  `Subscribed<T>` is `!Send`.
 - "Discrete events" (no notion of current value) return
   `impl futures::Stream<Item = T> + Send + 'static`. Producers that
   used to expose `(Self, async_channel::Receiver<T>)` tuples must

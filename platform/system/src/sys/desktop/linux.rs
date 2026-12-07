@@ -130,3 +130,79 @@ impl kernel::KernelFiles for SystemFiles {
         path.try_exists()
     }
 }
+
+/// rtnetlink multicast groups (`RTMGRP_*`, `linux/rtnetlink.h`): links,
+/// IPv4 and IPv6 addresses, and IPv4 and IPv6 routes.
+const RTNETLINK_GROUPS: u32 = 0x1 | 0x10 | 0x40 | 0x100 | 0x400;
+
+/// Signals sent whenever the network state the active source reads changes:
+/// `NetworkManager`'s properties, or the kernel's links, addresses and routes.
+pub async fn watch()
+-> Result<impl futures::Stream<Item = Result<(), SystemError>> + Send + 'static, SystemError> {
+    use futures::StreamExt as _;
+    Ok(match source().await? {
+        Source::NetworkManager(bus) => network_manager_watch(bus).await?.left_stream(),
+        Source::Kernel => kernel_watch()?.right_stream(),
+    })
+}
+
+async fn network_manager_watch(
+    bus: Connection,
+) -> Result<impl futures::Stream<Item = Result<(), SystemError>> + Send + 'static, SystemError> {
+    use futures::StreamExt as _;
+    let failed = |error: &dyn std::fmt::Display| {
+        SystemError::Platform(format!("watching NetworkManager's state: {error}"))
+    };
+    let properties = PropertiesProxy::builder(&bus)
+        .destination(NM_SERVICE)
+        .path(NM_PATH)
+        .build()
+        .await
+        .map_err(|error| failed(&error))?;
+    let changes = properties
+        .receive_properties_changed()
+        .await
+        .map_err(|error| failed(&error))?;
+    // The stream holds the proxy, which holds the bus connection.
+    Ok(changes.filter_map(|signal| {
+        let ours = signal
+            .args()
+            .is_ok_and(|args| args.interface_name.as_str() == NM_INTERFACE);
+        futures::future::ready(ours.then_some(Ok(())))
+    }))
+}
+
+fn kernel_watch()
+-> Result<impl futures::Stream<Item = Result<(), SystemError>> + Send + 'static, SystemError> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, netlink::SocketAddrNetlink};
+    fn failed(call: &str, error: &dyn std::fmt::Display) -> SystemError {
+        SystemError::Platform(format!("{call} on an rtnetlink socket failed: {error}"))
+    }
+    // `None` selects `NETLINK_ROUTE`.
+    let socket = rustix::net::socket_with(
+        AddressFamily::NETLINK,
+        SocketType::RAW,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .map_err(|error| failed("socket", &error))?;
+    rustix::net::bind(&socket, &SocketAddrNetlink::new(0, RTNETLINK_GROUPS))
+        .map_err(|error| failed("bind", &error))?;
+    let socket = async_io::Async::new(socket).map_err(|error| failed("registering", &error))?;
+    Ok(futures::stream::unfold(socket, |socket| async move {
+        // Only the arrival matters; a message longer than the buffer is
+        // truncated, which is harmless here.
+        let mut message = [0_u8; 4096];
+        let read = socket
+            .read_with(|fd| match rustix::io::read(fd, &mut message) {
+                // `NOBUFS`: the kernel dropped notifications because they
+                // arrived faster than they were read; the state changed all
+                // the same.
+                Ok(_) | Err(rustix::io::Errno::NOBUFS) => Ok(()),
+                Err(error) => Err(io::Error::from(error)),
+            })
+            .await
+            .map_err(|error| failed("read", &error));
+        Some((read, socket))
+    }))
+}

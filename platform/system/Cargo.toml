@@ -16,11 +16,18 @@ workspace = true
 [dependencies]
 thiserror.workspace = true
 futures.workspace = true
-futures-timer.workspace = true
+tracing.workspace = true
+waterkit-core.workspace = true
+executor-core.workspace = true
 
-# Desktop (System Info & Thermal)
-[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
+# Windows and Linux (System Info & Thermal); Apple platforms read Mach host
+# statistics directly.
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 sysinfo.workspace = true
+
+# CPU sampling interval timer in `load` on Apple, Windows and Linux.
+[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "ios"))'.dependencies]
+futures-timer.workspace = true
 
 # Windows connectivity: the Network List Manager reports internet
 # connectivity, and the IP Helper adapter table names the transport.
@@ -38,9 +45,10 @@ windows = { workspace = true, features = [
 # kernel's interface and route tables otherwise.
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus.workspace = true
-
-[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
-tracing.workspace = true
+# Kernel change notifications where NetworkManager does not run: an rtnetlink
+# socket, read through the async-io reactor.
+rustix = { workspace = true, features = ["net"] }
+async-io.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 block2.workspace = true
@@ -51,14 +59,14 @@ objc2-foundation = { workspace = true, features = ["NSProcessInfo"] }
 
 # Android
 [target.'cfg(target_os = "android")'.dependencies]
-waterkit-build.workspace = true
+waterkit-build = { workspace = true, features = ["native-callback"] }
 jni.workspace = true
 ndk-context.workspace = true
 
 # Android helper classes the packager compiles into the application's
 # classpath (see water-rs/cli's android backend).
 [package.metadata.waterui.android]
-kotlin-sources = ["src/sys/android/SystemHelper.kt"]
+kotlin-sources = ["src/sys/android/SystemHelper.kt", "src/sys/android/ConnectivityWatch.kt"]
 
 [[package.metadata.waterui.android.keep]]
 class = "com.waterkit.system.SystemHelper"
@@ -66,6 +74,13 @@ members = [
     "public static int getConnectivity(android.content.Context)",
     "public static java.lang.Integer getThermalState(android.content.Context)",
     "public static com.waterkit.system.SystemHelper$MemoryLoad getMemoryLoad(android.content.Context)",
+]
+
+[[package.metadata.waterui.android.keep]]
+class = "com.waterkit.system.ConnectivityWatch"
+members = [
+    "public <init>(android.content.Context, waterkit.build.NativeChannel)",
+    "public void close()",
 ]
 
 [[package.metadata.waterui.android.keep]]

@@ -145,3 +145,150 @@ fn adapter_table() -> Result<Vec<Adapter>, SystemError> {
     }
     Ok(table)
 }
+
+/// One IP Helper change registration; dropping it cancels the registration.
+/// `CancelMibChangeNotify2` returns only after in-flight callbacks finish, so
+/// the shared sender outlives every callback that can read it.
+struct Registration(windows::Win32::Foundation::HANDLE);
+
+// SAFETY: a notification handle is a plain kernel handle, cancellable from any
+// thread.
+unsafe impl Send for Registration {}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from a successful `Notify*` call and is
+        // cancelled exactly once.
+        let status =
+            unsafe { windows::Win32::NetworkManagement::IpHelper::CancelMibChangeNotify2(self.0) };
+        if status != NO_ERROR {
+            tracing::error!(status = status.0, "CancelMibChangeNotify2 failed");
+        }
+    }
+}
+
+/// Signals sent whenever an IP interface, a route, or the system's
+/// connectivity hint changes.
+pub struct Watch {
+    // Declared before `sender` so the registrations are cancelled, and their
+    // callbacks drained, before the sender they point at is freed.
+    _registrations: Vec<Registration>,
+    _sender: Box<futures::channel::mpsc::UnboundedSender<()>>,
+    signals: futures::channel::mpsc::UnboundedReceiver<()>,
+}
+
+impl futures::Stream for Watch {
+    type Item = Result<(), SystemError>;
+
+    fn poll_next(
+        mut self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Option<Self::Item>> {
+        use futures::StreamExt as _;
+        self.signals
+            .poll_next_unpin(cx)
+            .map(|signal| signal.map(Ok))
+    }
+}
+
+/// Wakes the watch from an IP Helper callback.
+///
+/// # Safety
+///
+/// `context` is the `UnboundedSender` a live [`Watch`] owns.
+unsafe fn signal(context: *const core::ffi::c_void) {
+    // SAFETY: guaranteed by the caller.
+    let sender = unsafe { &*context.cast::<futures::channel::mpsc::UnboundedSender<()>>() };
+    let _ = sender.unbounded_send(());
+}
+
+unsafe extern "system" fn interface_changed(
+    context: *const core::ffi::c_void,
+    _row: *const windows::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_ROW,
+    _kind: windows::Win32::NetworkManagement::IpHelper::MIB_NOTIFICATION_TYPE,
+) {
+    // SAFETY: registered with a `Watch`'s sender as the context.
+    unsafe { signal(context) };
+}
+
+unsafe extern "system" fn route_changed(
+    context: *const core::ffi::c_void,
+    _row: *const windows::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2,
+    _kind: windows::Win32::NetworkManagement::IpHelper::MIB_NOTIFICATION_TYPE,
+) {
+    // SAFETY: registered with a `Watch`'s sender as the context.
+    unsafe { signal(context) };
+}
+
+unsafe extern "system" fn connectivity_hint_changed(
+    context: *const core::ffi::c_void,
+    _hint: windows::Win32::Networking::WinSock::NL_NETWORK_CONNECTIVITY_HINT,
+) {
+    // SAFETY: registered with a `Watch`'s sender as the context.
+    unsafe { signal(context) };
+}
+
+#[expect(
+    clippy::unused_async,
+    reason = "the desktop watch signature is async because Linux connects to the system bus"
+)]
+pub async fn watch() -> Result<Watch, SystemError> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        NotifyIpInterfaceChange, NotifyNetworkConnectivityHintChange, NotifyRouteChange2,
+    };
+    let (sender, signals) = futures::channel::mpsc::unbounded();
+    let sender = Box::new(sender);
+    let context: *const core::ffi::c_void = (&raw const *sender).cast();
+    let mut registrations = Vec::with_capacity(3);
+    let check = |call: &str, status: WIN32_ERROR| {
+        if status == NO_ERROR {
+            Ok(())
+        } else {
+            Err(SystemError::Platform(format!(
+                "{call} failed: {}",
+                windows::core::Error::from(status.to_hresult())
+            )))
+        }
+    };
+    let mut handle = windows::Win32::Foundation::HANDLE::default();
+    // SAFETY: `context` points at the boxed sender `Watch` keeps alive until
+    // every registration is cancelled.
+    check("NotifyIpInterfaceChange", unsafe {
+        NotifyIpInterfaceChange(
+            AF_UNSPEC,
+            Some(interface_changed),
+            Some(context),
+            false,
+            &raw mut handle,
+        )
+    })?;
+    registrations.push(Registration(handle));
+    let mut handle = windows::Win32::Foundation::HANDLE::default();
+    // SAFETY: as above.
+    check("NotifyRouteChange2", unsafe {
+        NotifyRouteChange2(
+            AF_UNSPEC,
+            Some(route_changed),
+            context,
+            false,
+            &raw mut handle,
+        )
+    })?;
+    registrations.push(Registration(handle));
+    let mut handle = windows::Win32::Foundation::HANDLE::default();
+    // SAFETY: as above.
+    check("NotifyNetworkConnectivityHintChange", unsafe {
+        NotifyNetworkConnectivityHintChange(
+            Some(connectivity_hint_changed),
+            Some(context),
+            false,
+            &raw mut handle,
+        )
+    })?;
+    registrations.push(Registration(handle));
+    Ok(Watch {
+        _registrations: registrations,
+        _sender: sender,
+        signals,
+    })
+}

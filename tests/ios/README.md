@@ -68,6 +68,12 @@ cargo run -p waterkit-test -- ios device/camera \
     --ssh lexoliu@lexos-mac-mini
 ```
 
+Add `--interactive` to run cases that need someone to act on the device during
+the run. `system.connectivity_changes` waits up to 90 seconds for the device's
+network to change: switch Wi-Fi off once the app opens, then back on. The
+switch reaches the test process as `WATERKIT_TEST_INTERACTIVE`, through
+`xcodebuild`'s `TEST_RUNNER_` environment forwarding.
+
 On a device the runner:
 
 1. installs the app with `xcrun devicectl device install app`;

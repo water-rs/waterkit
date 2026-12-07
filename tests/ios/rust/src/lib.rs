@@ -498,10 +498,13 @@ async fn record_secret(report: &mut TestReport) {
 
 #[cfg(feature = "system")]
 async fn record_system(report: &mut TestReport) {
-    let current = futures::StreamExt::next(&mut Box::pin(waterkit::system::connectivity_changes()))
+    use futures::StreamExt as _;
+    let mut changes = Box::pin(waterkit::system::connectivity_changes());
+    let current = changes
+        .next()
         .await
         .expect("connectivity_changes yields the current state");
-    match current {
+    match &current {
         Ok(connectivity) => report.push(TestCase::passed_with_message(
             "system.connectivity",
             format!("connection_type={:?}", connectivity.connection_type()),
@@ -511,7 +514,52 @@ async fn record_system(report: &mut TestReport) {
             format!("connectivity query failed: {error}"),
         )),
     }
+    // `waterkit-test ios --interactive` sets this through `xcodebuild`'s
+    // `TEST_RUNNER_` environment forwarding.
+    if std::env::var("WATERKIT_TEST_INTERACTIVE").as_deref() != Ok("1") {
+        report.push(TestCase::skipped(
+            "system.connectivity_changes",
+            "following a change needs the device's default network to change during the run",
+        ));
+        return;
+    }
+    let Ok(first) = current else {
+        report.push(TestCase::failed(
+            "system.connectivity_changes",
+            "no current state to follow",
+        ));
+        return;
+    };
+    let next = futures::future::select(
+        changes.next(),
+        futures_timer::Delay::new(CONNECTIVITY_CHANGE_WINDOW),
+    )
+    .await;
+    report.push(match next {
+        futures::future::Either::Left((Some(Ok(next)), _)) => TestCase::passed_with_message(
+            "system.connectivity_changes",
+            format!(
+                "{:?} -> {:?}",
+                first.connection_type(),
+                next.connection_type()
+            ),
+        ),
+        futures::future::Either::Left((Some(Err(error)), _)) => {
+            TestCase::failed("system.connectivity_changes", error.to_string())
+        }
+        futures::future::Either::Left((None, _)) => {
+            TestCase::failed("system.connectivity_changes", "the stream ended")
+        }
+        futures::future::Either::Right(_) => TestCase::failed(
+            "system.connectivity_changes",
+            format!("no change within {CONNECTIVITY_CHANGE_WINDOW:?}"),
+        ),
+    });
 }
+
+/// How long the interactive run waits for the device's network to change.
+#[cfg(feature = "system")]
+const CONNECTIVITY_CHANGE_WINDOW: std::time::Duration = std::time::Duration::from_secs(90);
 
 #[cfg(feature = "screen")]
 fn record_screen(report: &mut TestReport) {

@@ -34,15 +34,26 @@ enum Source {
     Kernel,
 }
 
-pub async fn transport() -> Result<ConnectionType, SystemError> {
+/// The network a Linux connection runs over.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum NetworkId {
+    /// `NetworkManager`'s primary active connection, an object it creates
+    /// for each activation of a connection.
+    ActiveConnection(String),
+    /// The default route the kernel sends internet traffic through.
+    Route(kernel::Route),
+}
+
+pub async fn current() -> Result<(ConnectionType, Option<NetworkId>), SystemError> {
     match source().await? {
         Source::NetworkManager(bus) => {
             tracing::debug!("reading connectivity from NetworkManager");
-            network_manager_transport(&bus).await
+            network_manager_current(&bus).await
         }
         Source::Kernel => {
             tracing::debug!("NetworkManager is not running; reading connectivity from the kernel");
-            kernel::transport(&SystemFiles)
+            let (transport, route) = kernel::internet(&SystemFiles)?;
+            Ok((transport, route.map(NetworkId::Route)))
         }
     }
 }
@@ -88,7 +99,9 @@ async fn source() -> Result<Source, SystemError> {
     })
 }
 
-async fn network_manager_transport(bus: &Connection) -> Result<ConnectionType, SystemError> {
+async fn network_manager_current(
+    bus: &Connection,
+) -> Result<(ConnectionType, Option<NetworkId>), SystemError> {
     let failed = |error: &dyn std::fmt::Display| {
         SystemError::Platform(format!("reading NetworkManager's state: {error}"))
     };
@@ -110,11 +123,18 @@ async fn network_manager_transport(bus: &Connection) -> Result<ConnectionType, S
     };
     let state = take("State")?;
     let primary_connection_type = take("PrimaryConnectionType")?;
-    network_manager::transport(
+    let primary_connection = take("PrimaryConnection")?;
+    let transport = network_manager::transport(
         u32::try_from(state).map_err(|error| failed(&format!("State: {error}")))?,
         &String::try_from(primary_connection_type)
             .map_err(|error| failed(&format!("PrimaryConnectionType: {error}")))?,
-    )
+    )?;
+    let primary_connection = zbus::zvariant::OwnedObjectPath::try_from(primary_connection)
+        .map_err(|error| failed(&format!("PrimaryConnection: {error}")))?;
+    // `NetworkManager` reports no primary connection as the path `/`.
+    let network = (transport != ConnectionType::None && primary_connection.as_str() != "/")
+        .then(|| NetworkId::ActiveConnection(primary_connection.as_str().to_owned()));
+    Ok((transport, network))
 }
 
 /// The real `/proc` and `/sys`.

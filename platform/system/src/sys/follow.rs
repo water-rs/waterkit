@@ -86,7 +86,7 @@ mod tests {
         let items: Vec<_> = futures::executor::block_on(
             follow(async move { Ok(signals) }, move || {
                 counted.fetch_add(1, Ordering::SeqCst);
-                async { Ok(ConnectivityInfo::new(ConnectionType::Wifi, true)) }
+                async { Ok(ConnectivityInfo::new(ConnectionType::Wifi, true, None)) }
             })
             .collect(),
         );
@@ -105,7 +105,7 @@ mod tests {
                         "no bus".into(),
                     ))
                 },
-                || async { Ok(ConnectivityInfo::new(ConnectionType::Wifi, true)) },
+                || async { Ok(ConnectivityInfo::new(ConnectionType::Wifi, true, None)) },
             )
             .collect(),
         );

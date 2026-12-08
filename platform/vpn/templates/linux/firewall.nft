@@ -1,0 +1,30 @@
+# Creating the table before deleting it makes the deletion succeed whether
+# or not the table exists, so the batch replaces it atomically.
+table inet waterkit_vpn
+delete table inet waterkit_vpn
+table inet waterkit_vpn {
+{%- if let Some(lan) = block %}
+	chain output {
+		type filter hook output priority filter; policy drop;
+		oifname "lo" accept
+		oifname "{{ device }}" accept
+		meta mark {{ mark }} accept
+{%- for network in lan.v4 %}
+		ip daddr {{ network }} accept
+{%- endfor %}
+{%- for network in lan.v6 %}
+		ip6 daddr {{ network }} accept
+{%- endfor %}
+	}
+{%- endif %}
+{%- if let Some(split) = split %}
+	chain split {
+		type route hook output priority mangle; policy accept;
+		socket cgroupv2 level {{ split.level }} {% if split.only %}!= {% endif %}"{{ split.cgroup }}" meta mark set {{ mark }}
+	}
+	chain split_nat {
+		type nat hook postrouting priority srcnat; policy accept;
+		meta mark {{ mark }} oifname != "{{ device }}" masquerade
+	}
+{%- endif %}
+}

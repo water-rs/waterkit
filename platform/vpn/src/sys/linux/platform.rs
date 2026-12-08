@@ -9,6 +9,8 @@ use futures::TryStreamExt;
 use ipnet::IpNet;
 use rtnetlink::{Handle, LinkUnspec, RouteMessageBuilder};
 
+use super::firewall::{self, Lan, Rules};
+use super::split::Splitter;
 use super::{Protector, TUNNEL_BYPASS_MARK};
 use crate::host::{Device, Platform};
 use crate::profile::ProfileOptions;
@@ -50,8 +52,13 @@ pub struct LinuxPlatform {
     path: tokio::sync::watch::Receiver<waterkit_system::ConnectivityInfo>,
     secret: Option<Vec<u8>>,
     options: ProfileOptions,
+    /// The service's unit name without `.service`, which names the units
+    /// per-app routing starts.
+    unit: String,
     rules: bool,
-    blocking: bool,
+    /// Whether the firewall table is installed.
+    firewall: bool,
+    splitter: Option<Splitter>,
 }
 
 fn platform_error(context: &str, error: impl std::fmt::Display) -> TunnelError {
@@ -63,6 +70,7 @@ impl LinuxPlatform {
         path: tokio::sync::watch::Receiver<waterkit_system::ConnectivityInfo>,
         secret: Option<Vec<u8>>,
         options: ProfileOptions,
+        unit: String,
     ) -> Result<Self, TunnelError> {
         let (connection, netlink, _) =
             rtnetlink::new_connection().map_err(|error| platform_error("netlink", error))?;
@@ -74,20 +82,23 @@ impl LinuxPlatform {
             path,
             secret,
             options,
+            unit,
             rules: false,
-            blocking: false,
+            firewall: false,
+            splitter: None,
         })
     }
 
     /// Undoes what the host set up: the routing rules, the tunnel's routes
     /// and the device's DNS; dropping the device removes it.
     pub(crate) async fn teardown(&mut self) {
-        if self.blocking {
-            if let Err(error) = super::firewall::unblock() {
-                tracing::error!(%error, "removing the kill switch failed");
+        if self.firewall {
+            if let Err(error) = firewall::remove().await {
+                tracing::error!(%error, "removing the firewall table failed");
             }
-            self.blocking = false;
+            self.firewall = false;
         }
+        self.splitter = None;
         if self.rules {
             if let Err(error) = self.delete_rules().await {
                 tracing::error!(%error, "removing the tunnel's routing rules failed");
@@ -138,6 +149,42 @@ impl LinuxPlatform {
                 .await
                 .map_err(|error| platform_error("removing a routing rule", error))?;
         }
+        Ok(())
+    }
+
+    /// Installs the firewall table the profile and `settings` call for:
+    /// the kill switch, per-app routing, both or neither.
+    async fn apply_firewall(
+        &mut self,
+        device: &TunDevice,
+        settings: &TunnelSettings,
+    ) -> Result<(), TunnelError> {
+        match (settings.app_filter(), &self.splitter) {
+            (Some(filter), Some(splitter)) => splitter.retarget(filter),
+            (Some(filter), None) => {
+                self.splitter =
+                    Some(Splitter::start(self.resolved.bus(), &self.unit, filter).await?);
+            }
+            (None, _) => self.splitter = None,
+        }
+        let block = self
+            .options
+            .block_outside_tunnel
+            .then(|| Lan::new(self.options.allow_lan));
+        let split = self.splitter.as_ref().map(Splitter::split);
+        if block.is_none() && split.is_none() {
+            if self.firewall {
+                firewall::remove().await?;
+                self.firewall = false;
+            }
+            return Ok(());
+        }
+        let name = device
+            .device
+            .name()
+            .map_err(|error| platform_error("reading the TUN device name", error))?;
+        firewall::apply(&Rules::new(&name, block, split)).await?;
+        self.firewall = true;
         Ok(())
     }
 
@@ -344,18 +391,10 @@ impl Platform for LinuxPlatform {
         } else {
             let created = self.create_device().await?;
             self.device = Some(created.clone());
-            if self.options.block_outside_tunnel {
-                let name = created
-                    .0
-                    .device
-                    .name()
-                    .map_err(|error| platform_error("reading the TUN device name", error))?;
-                super::firewall::block(&name, self.options.allow_lan)?;
-                self.blocking = true;
-            }
             created
         };
         self.apply(index, settings).await?;
+        self.apply_firewall(&device, settings).await?;
         Ok(device)
     }
 

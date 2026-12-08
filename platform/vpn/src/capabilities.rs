@@ -69,7 +69,7 @@ pub const fn capabilities() -> VpnCapabilities {
             tunnel: true,
             match_domains: true,
             http_proxy: false,
-            per_app: false,
+            per_app: true,
             block_outside_tunnel: true,
             on_demand: false,
         }

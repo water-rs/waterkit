@@ -6,6 +6,7 @@ mod firewall;
 mod platform;
 mod polkit;
 pub mod service;
+mod split;
 
 use std::io;
 use std::net::SocketAddr;

@@ -227,7 +227,11 @@ async fn run_one<S: Shape>(
         None => return finish(&report, Disconnect::System),
     };
     let (path_tx, path) = watch::channel(path);
-    let mut platform = match LinuxPlatform::new(path, secret, options).await {
+    let unit = match bundle_id() {
+        Ok(bundle_id) => format!("{bundle_id}.{SERVICE_NAME}"),
+        Err(error) => return finish(&report, Disconnect::Failed(TunnelError::Platform(error))),
+    };
+    let mut platform = match LinuxPlatform::new(path, secret, options, unit).await {
         Ok(platform) => platform,
         Err(error) => return finish(&report, Disconnect::Failed(error)),
     };

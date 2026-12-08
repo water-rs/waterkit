@@ -35,6 +35,18 @@ fn split_error(context: &str, error: impl std::fmt::Display) -> TunnelError {
     TunnelError::Platform(format!("per-app routing: {context}: {error}"))
 }
 
+/// `error` with each error it was caused by, which aya keeps in `source`
+/// (the syscall's errno among them).
+fn chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        text.push_str(&format!(": {next}"));
+        cause = next.source();
+    }
+    text
+}
+
 /// The loaded, attached program; dropping it detaches it.
 pub struct Splitter {
     _program: Ebpf,
@@ -63,13 +75,13 @@ impl Splitter {
             .override_global("ONLY", &only, true)
             .override_global("MARK", &TUNNEL_BYPASS_MARK, true)
             .load(PROGRAM)
-            .map_err(|error| split_error("loading the BPF program", error))?;
+            .map_err(|error| split_error("loading the BPF program", chain(&error)))?;
         let mut table: HashMap<_, App, u8> = HashMap::try_from(
             program
                 .map_mut("APPS")
                 .ok_or_else(|| split_error("the BPF program", "it has no APPS map"))?,
         )
-        .map_err(|error| split_error("the BPF program's APPS map", error))?;
+        .map_err(|error| split_error("the BPF program's APPS map", chain(&error)))?;
         for app in apps {
             let metadata = std::fs::metadata(Path::new(app)).map_err(|error| {
                 TunnelError::Config(format!("the app {app} cannot be routed per app: {error}"))
@@ -90,12 +102,12 @@ impl Splitter {
             .map_err(|error| split_error("the BPF program", error))?;
         split
             .load()
-            .map_err(|error| split_error("the kernel refused the BPF program", error))?;
+            .map_err(|error| split_error("the kernel refused the BPF program", chain(&error)))?;
         let root = std::fs::File::open(CGROUP_ROOT)
             .map_err(|error| split_error(&format!("opening {CGROUP_ROOT}"), error))?;
         split
             .attach(root, CgroupAttachMode::AllowMultiple)
-            .map_err(|error| split_error("attaching the BPF program", error))?;
+            .map_err(|error| split_error("attaching the BPF program", chain(&error)))?;
         Ok(Self { _program: program })
     }
 }

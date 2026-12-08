@@ -5097,6 +5097,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-network-extension"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9126ecdaea052ce2a6b7a894303d0806368b92c77165052da1c3eb52d9e5f9b1"
+dependencies = [
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-open-directory"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9278,12 +9289,18 @@ name = "waterkit-vpn"
 version = "0.3.0"
 dependencies = [
  "askama",
+ "async-channel",
  "aya",
  "base64 0.23.1",
+ "block2 0.6.2",
  "boringtun",
+ "dispatch2",
  "futures",
  "ipnet",
  "jni",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-network-extension",
  "rtnetlink",
  "serde",
  "serde_json",
@@ -9295,6 +9312,7 @@ dependencies = [
  "tun-rs",
  "waterkit-core",
  "waterkit-system",
+ "waterui-meta",
  "windows 0.62.2",
  "zbus 6.3.0",
 ]
@@ -9320,6 +9338,11 @@ dependencies = [
  "waterkit-core",
  "zip",
 ]
+
+[[package]]
+name = "waterui-meta"
+version = "0.5.1"
+source = "git+https://github.com/water-rs/waterui?branch=main#e769de0ddebdb54a9aabcde6abef0e6f72cbd22c"
 
 [[package]]
 name = "wayland-backend"

@@ -40,6 +40,15 @@ tracing-subscriber = { workspace = true, default-features = false, features = ["
 tun-rs = { version = "2.8.20", default-features = false, features = ["async_tokio"] }
 zbus = { workspace = true, default-features = false, features = ["tokio"] }
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+async-channel = { version = "2.5.0", default-features = false, features = ["std"] }
+block2 = { workspace = true, default-features = false, features = ["std"] }
+dispatch2 = { workspace = true, default-features = false, features = ["std"] }
+objc2 = { workspace = true, default-features = false, features = ["std"] }
+objc2-foundation = { workspace = true, default-features = false, features = ["std"] }
+objc2-network-extension = { version = "0.3.2", default-features = false, features = ["std", "block2"] }
+waterui-meta = { git = "https://github.com/water-rs/waterui", branch = "main", version = "0.5.1" }
+
 [dev-dependencies]
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 boringtun = { version = "0.7.1", default-features = false }

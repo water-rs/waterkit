@@ -106,7 +106,9 @@ impl Splitter {
         let root = std::fs::File::open(CGROUP_ROOT)
             .map_err(|error| split_error(&format!("opening {CGROUP_ROOT}"), error))?;
         split
-            .attach(root, CgroupAttachMode::AllowMultiple)
+            // A link attachment coexists with other programs whatever the
+            // mode; `Single` passes no attach flags to `bpf_link_create`.
+            .attach(root, CgroupAttachMode::Single)
             .map_err(|error| split_error("attaching the BPF program", chain(&error)))?;
         Ok(Self { _program: program })
     }

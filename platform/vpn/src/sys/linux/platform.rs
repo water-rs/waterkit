@@ -296,7 +296,13 @@ impl LinuxPlatform {
     async fn add_rules(&self) -> Result<(), TunnelError> {
         use rtnetlink::packet_route::rule::RuleFlags;
         for v6 in [false, true] {
-            let rule = self.netlink.rule().add();
+            // `add` starts with `FR_ACT_UNSPEC`, which the kernel's lookup
+            // rejects with `EINVAL`; both rules look up a table.
+            let rule = self
+                .netlink
+                .rule()
+                .add()
+                .action(rtnetlink::packet_route::rule::RuleAction::ToTable);
             let mut unmarked = rule
                 .clone()
                 .priority(RULE_PRIORITY + 1)

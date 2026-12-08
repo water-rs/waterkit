@@ -1,4 +1,4 @@
-//! A WireGuard protocol for waterkit-vpn, written as a [`Datagram`] over
+//! A `WireGuard` protocol for waterkit-vpn, written as a [`Datagram`] over
 //! boringtun's sans-IO `Tunn`.
 //!
 //! The app exports it with `waterkit_vpn::export!(datagram: WireGuard)`,
@@ -25,11 +25,11 @@ use waterkit_vpn::{Datagram, Io, Profile, Protocol, TunnelError, TunnelSettings,
 /// (`device/mod.rs`, `register_timers`).
 const TIMER_TICK: Duration = Duration::from_millis(250);
 
-/// The largest datagram `Tunn` writes: an IP packet plus WireGuard's 32-byte
-/// data header and 16-byte tag (the WireGuard paper, section 5.4.6).
+/// The largest datagram `Tunn` writes: an IP packet plus `WireGuard`'s 32-byte
+/// data header and 16-byte tag (the `WireGuard` paper, section 5.4.6).
 const BUFFER: usize = 65_535 + 32 + 16;
 
-/// A WireGuard peer, the way `wg-quick` configures one.
+/// A `WireGuard` peer, the way `wg-quick` configures one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// This side's private key, base64.
@@ -48,7 +48,7 @@ pub struct Config {
     pub persistent_keepalive: Option<u16>,
 }
 
-/// A WireGuard session.
+/// A `WireGuard` session.
 pub struct WireGuard {
     tunn: Tunn,
     buf: Box<[u8]>,

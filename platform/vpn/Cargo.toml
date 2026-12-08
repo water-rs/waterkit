@@ -72,3 +72,51 @@ description = "VPN tunnel"
 linux.capabilities = ["CAP_NET_ADMIN", "CAP_BPF", "CAP_PERFMON"]
 linux.user = "root"
 linux.polkit-message = "Authentication is required to control the VPN"
+
+# Android helper classes the packager compiles into the application's
+# classpath, and the manifest entries the tunnel host needs.
+[package.metadata.waterui.android]
+kotlin-sources = ["src/sys/android/WaterkitVpnService.kt", "src/sys/android/VpnClient.kt"]
+
+[[package.metadata.waterui.android.keep]]
+class = "waterkit.vpn.WaterkitVpnService"
+members = [
+    "public void publish(java.lang.String)",
+    "public int establish(java.lang.String, java.lang.String[], java.lang.String[], java.lang.String[], java.lang.String[], java.lang.String[], int, java.lang.String, int, java.lang.String[], java.lang.String[])",
+    "private native long nativeStart(java.lang.String, java.lang.String, java.lang.String)",
+    "private native void nativeStop(long)",
+    "private native void nativeRevoke(long)",
+    "private native java.lang.String nativeTraffic(long)",
+]
+
+[[package.metadata.waterui.android.keep]]
+class = "waterkit.vpn.VpnClient"
+members = [
+    "public <init>(android.content.Context, waterkit.build.NativeChannel)",
+    "public android.content.Intent prepare()",
+    "public void start(java.lang.String, java.lang.String, java.lang.String, java.lang.String, java.lang.String)",
+    "public void stop()",
+    "public java.lang.String traffic()",
+    "public void close()",
+]
+
+[[package.metadata.waterui.android.service]]
+name = "waterkit.vpn.WaterkitVpnService"
+exported = false
+permission = "android.permission.BIND_VPN_SERVICE"
+# VPN apps are among those Android allows the systemExempted type:
+# https://developer.android.com/develop/background-work/services/fgs/service-types#system-exempted
+foreground-service-type = ["systemExempted"]
+
+[[package.metadata.waterui.android.service.intent-filter]]
+actions = ["android.net.VpnService"]
+
+[[package.metadata.waterui.android.service.meta-data]]
+name = "android.net.VpnService.SUPPORTS_ALWAYS_ON"
+value = true
+
+[[package.metadata.waterui.android.uses-permission]]
+name = "android.permission.FOREGROUND_SERVICE"
+
+[[package.metadata.waterui.android.uses-permission]]
+name = "android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED"

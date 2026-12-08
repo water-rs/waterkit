@@ -80,7 +80,7 @@ impl Splitter {
                     .map_err(|error| TunnelError::Config(format!("the app {app}: {error}")))?,
             };
             table
-                .insert(key, 1, 0)
+                .insert(&key, &1, 0)
                 .map_err(|error| split_error(&format!("listing the app {app}"), error))?;
         }
         let split: &mut CgroupSock = program

@@ -7,13 +7,13 @@ use std::io::{self, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::Arc;
 
-use jni::objects::{Global, JObject, JObjectArray, JValue};
+use jni::objects::{JObject, JObjectArray, JValue};
 use jni::{Env, JavaVM, jni_sig, jni_str};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::watch;
 use waterkit_system::ConnectivityInfo;
 
-use super::Protector;
+use super::{Protector, ServiceRef};
 use crate::host::{Device, Platform};
 use crate::{AppFilter, Network, TunnelError, TunnelSettings};
 
@@ -74,7 +74,7 @@ fn strings<'local>(
 /// The running service.
 pub struct AndroidPlatform {
     vm: JavaVM,
-    service: Arc<Global<JObject<'static>>>,
+    service: ServiceRef,
     session: String,
     path: watch::Receiver<ConnectivityInfo>,
     secret: Option<String>,
@@ -83,7 +83,7 @@ pub struct AndroidPlatform {
 impl AndroidPlatform {
     pub const fn new(
         vm: JavaVM,
-        service: Arc<Global<JObject<'static>>>,
+        service: ServiceRef,
         session: String,
         path: watch::Receiver<ConnectivityInfo>,
         secret: Option<String>,
@@ -180,7 +180,7 @@ impl Platform for AndroidPlatform {
 
     fn network(&self) -> Network {
         Network::new(
-            Protector::new(self.vm.clone(), Arc::clone(&self.service)),
+            Protector::new(self.vm.clone(), self.service.clone()),
             self.path.borrow().clone(),
             self.secret.clone(),
         )

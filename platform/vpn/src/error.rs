@@ -43,6 +43,13 @@ pub enum VpnError {
     /// The tunnel failed to connect.
     #[error(transparent)]
     Tunnel(#[from] TunnelError),
+    /// The connection stopped before it connected: the app disconnected,
+    /// or the system stopped it.
+    #[error("the connection stopped before it connected: {0:?}")]
+    Interrupted(crate::Disconnect),
+    /// The tunnel host refused the request.
+    #[error("the tunnel host refused the request: {0}")]
+    Refused(String),
     /// The tunnel host is not reachable: not installed, or not running.
     #[error("the tunnel host is unavailable: {0}")]
     HostUnavailable(String),

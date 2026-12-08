@@ -8,7 +8,7 @@
 //! asked and counts traffic.
 
 mod capabilities;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 mod control;
 mod error;
 mod host;
@@ -18,6 +18,8 @@ mod protocol;
 mod settings;
 mod status;
 mod sys;
+#[cfg(target_os = "linux")]
+mod vpn;
 
 pub use capabilities::{VpnCapabilities, capabilities};
 pub use error::{TunnelError, VpnError};
@@ -26,6 +28,8 @@ pub use profile::{Notice, OnDemandRule, Profile};
 pub use protocol::{Datagram, Io, Protocol, Tunnel};
 pub use settings::{AppFilter, Dns, HttpProxy, IntoIpNet, TunnelSettings};
 pub use status::{Disconnect, Traffic, VpnStatus};
+#[cfg(target_os = "linux")]
+pub use vpn::Vpn;
 
 pub use ipnet;
 

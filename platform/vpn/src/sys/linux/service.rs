@@ -8,10 +8,10 @@ use std::sync::Arc;
 use futures::{Stream, StreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::platform::LinuxPlatform;
-use crate::control::{Event, Request};
+use crate::control::{Answer, Envelope, Event, Request};
 use crate::host::{Counters, HostEvent, Report};
 use crate::profile::ProfileOptions;
 use crate::{Disconnect, TunnelError, VpnStatus};
@@ -49,7 +49,12 @@ pub trait Shape: Send + 'static {
 
 /// What the supervisor is asked to do.
 enum Command {
-    Connect(serde_json::Value, Option<Vec<u8>>, ProfileOptions),
+    Connect {
+        config: serde_json::Value,
+        secret: Option<Vec<u8>>,
+        options: ProfileOptions,
+        outcome: oneshot::Sender<Answer>,
+    },
     Disconnect,
 }
 
@@ -139,18 +144,45 @@ async fn supervise<S: Shape>(
             let _ = stop.send(HostEvent::Stop(Disconnect::User));
             let _ = task.await;
         }
-        let Command::Connect(config, secret, options) = command else {
+        let Command::Connect {
+            config,
+            secret,
+            options,
+            outcome,
+        } = command
+        else {
             continue;
         };
         let config: S::Config = match serde_json::from_value(config) {
             Ok(config) => config,
             Err(error) => {
-                status.send_replace(VpnStatus::Disconnected(Some(Disconnect::Failed(
-                    TunnelError::Config(error.to_string()),
-                ))));
+                let reason = Disconnect::Failed(TunnelError::Config(error.to_string()));
+                status.send_replace(VpnStatus::Disconnected(Some(reason.clone())));
+                let _ = outcome.send(Answer::Stopped(reason));
                 continue;
             }
         };
+        // A fresh `Connecting` hides the previous connection's end from the
+        // outcome below.
+        status.send_replace(VpnStatus::Connecting);
+        let mut settled = status.subscribe();
+        tokio::spawn(async move {
+            let answer = match settled
+                .wait_for(|status| {
+                    matches!(
+                        status,
+                        VpnStatus::Connected { .. } | VpnStatus::Disconnected(_)
+                    )
+                })
+                .await
+                .map(|status| status.clone())
+            {
+                Ok(VpnStatus::Disconnected(Some(reason))) => Answer::Stopped(reason),
+                Ok(VpnStatus::Disconnected(None)) | Err(_) => Answer::Stopped(Disconnect::System),
+                Ok(_) => Answer::Done,
+            };
+            let _ = outcome.send(answer);
+        });
         let (events, events_rx) = mpsc::unbounded_channel();
         let report = Report {
             status: status.clone(),
@@ -212,14 +244,8 @@ fn finish(report: &Report, reason: Disconnect) {
         .send_replace(VpnStatus::Disconnected(Some(reason)));
 }
 
-async fn send(stream: &mut tokio::net::unix::OwnedWriteHalf, event: &Event) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(event).map_err(std::io::Error::other)?;
-    line.push(b'\n');
-    stream.write_all(&line).await
-}
-
 /// Serves one control client: forwards every status change, and carries
-/// out its requests once polkit allows them.
+/// out each request, concurrently, once polkit allows it.
 async fn client(
     stream: UnixStream,
     bus: zbus::Connection,
@@ -237,46 +263,109 @@ async fn client(
     };
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
+    let (answers, mut answers_rx) = mpsc::unbounded_channel::<Event>();
     let current = status.borrow_and_update().clone();
     if send(&mut write, &Event::Status(current)).await.is_err() {
         return;
     }
     loop {
-        tokio::select! {
+        let event = tokio::select! {
             changed = status.changed() => {
                 if changed.is_err() {
                     return;
                 }
-                let current = status.borrow_and_update().clone();
-                if send(&mut write, &Event::Status(current)).await.is_err() {
-                    return;
-                }
+                Event::Status(status.borrow_and_update().clone())
             }
+            Some(answer) = answers_rx.recv() => answer,
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { return };
-                let answer = match serde_json::from_str::<Request>(&line) {
-                    Ok(Request::Traffic) => Event::Traffic(counters.traffic()),
-                    Ok(request) => {
-                        let Some(pid) = credentials.pid() else { return };
-                        match super::polkit::authorized(&bus, &action, pid, credentials.uid()).await {
-                            Ok(true) => {
-                                let command = match request {
-                                    Request::Connect { config, secret, options } => Command::Connect(config, secret, options),
-                                    Request::Disconnect | Request::Traffic => Command::Disconnect,
-                                };
-                                let _ = commands.send(command);
-                                Event::Done
-                            }
-                            Ok(false) => Event::Refused(format!("polkit denied `{action}`")),
-                            Err(error) => Event::Refused(format!("polkit failed: {error}")),
-                        }
+                let Envelope { id, request } = match serde_json::from_str::<Envelope>(&line) {
+                    Ok(envelope) => envelope,
+                    Err(error) => {
+                        tracing::warn!(%error, "a control client sent a malformed request");
+                        return;
                     }
-                    Err(error) => Event::Refused(format!("malformed request: {error}")),
                 };
-                if send(&mut write, &answer).await.is_err() {
-                    return;
-                }
+                tokio::spawn(answer(
+                    id,
+                    request,
+                    credentials,
+                    bus.clone(),
+                    action.clone(),
+                    commands.clone(),
+                    Arc::clone(&counters),
+                    answers.clone(),
+                ));
+                continue;
             }
+        };
+        if send(&mut write, &event).await.is_err() {
+            return;
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one request's whole context, moved into its task"
+)]
+async fn answer(
+    id: u64,
+    request: Request,
+    credentials: tokio::net::unix::UCred,
+    bus: zbus::Connection,
+    action: String,
+    commands: mpsc::UnboundedSender<Command>,
+    counters: Arc<Counters>,
+    answers: mpsc::UnboundedSender<Event>,
+) {
+    let answer = if let Request::Traffic = request {
+        Answer::Traffic(counters.traffic())
+    } else {
+        match authorize(&bus, &action, credentials).await {
+            Err(refusal) => Answer::Refused(refusal),
+            Ok(()) => match request {
+                Request::Connect {
+                    config,
+                    secret,
+                    options,
+                } => {
+                    let (outcome, settled) = oneshot::channel();
+                    let _ = commands.send(Command::Connect {
+                        config,
+                        secret,
+                        options,
+                        outcome,
+                    });
+                    settled.await.unwrap_or(Answer::Stopped(Disconnect::System))
+                }
+                Request::Disconnect | Request::Traffic => {
+                    let _ = commands.send(Command::Disconnect);
+                    Answer::Done
+                }
+            },
+        }
+    };
+    let _ = answers.send(Event::Answer { id, answer });
+}
+
+async fn authorize(
+    bus: &zbus::Connection,
+    action: &str,
+    credentials: tokio::net::unix::UCred,
+) -> Result<(), String> {
+    let pid = credentials
+        .pid()
+        .ok_or("the control client's process id is unknown")?;
+    match super::polkit::authorized(bus, action, pid, credentials.uid()).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("polkit denied `{action}`")),
+        Err(error) => Err(format!("polkit failed: {error}")),
+    }
+}
+
+async fn send(stream: &mut tokio::net::unix::OwnedWriteHalf, event: &Event) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(event).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    stream.write_all(&line).await
 }

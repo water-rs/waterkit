@@ -15,5 +15,7 @@ pub(crate) use android::Protector;
 pub use apple::Protector;
 #[cfg(target_os = "linux")]
 pub use linux::Protector;
+#[cfg(target_os = "linux")]
+pub use linux::client::Client;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::Protector;

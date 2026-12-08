@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use futures::channel::oneshot;
+use tokio::sync::watch;
 use waterkit_core::{Subscribed, SubscribedSink, subscribed};
 
 use super::service::{SERVICE_NAME, SOCKET_NAME, bundle_id};
@@ -17,10 +18,14 @@ use crate::control::{Answer, Envelope, Event, Request};
 type Pending = (u64, oneshot::Sender<Answer>);
 
 /// A connection to the VPN service.
+///
+/// It is `Send` and `Sync`: the latest status lives in a `watch`, and each
+/// [`Subscribed`] handed out registers its sink with the reader.
 #[derive(Debug)]
 pub struct Client {
     requests: mpsc::Sender<(Request, oneshot::Sender<Answer>)>,
-    status: Subscribed<VpnStatus>,
+    latest: watch::Receiver<VpnStatus>,
+    sinks: mpsc::Sender<SubscribedSink<VpnStatus>>,
 }
 
 fn socket_path() -> Result<PathBuf, VpnError> {
@@ -40,16 +45,21 @@ impl Client {
         let reader = stream
             .try_clone()
             .map_err(|error| VpnError::Platform(error.to_string()))?;
-        let (status, sink) = subscribed(VpnStatus::Disconnected(None));
+        let (latest_tx, latest) = watch::channel(VpnStatus::Disconnected(None));
+        let (sinks, sinks_rx) = mpsc::channel();
         let (requests, requests_rx) = mpsc::channel();
         let (pending, pending_rx) = mpsc::channel();
         spawn("waterkit-vpn control writer", move || {
-            write(stream, &requests_rx, &pending)
+            write(stream, &requests_rx, &pending);
         })?;
         spawn("waterkit-vpn control reader", move || {
-            read(reader, &sink, &pending_rx)
+            read(reader, &latest_tx, &sinks_rx, &pending_rx);
         })?;
-        Ok(Self { requests, status })
+        Ok(Self {
+            requests,
+            latest,
+            sinks,
+        })
     }
 
     pub async fn request(&self, request: Request) -> Result<Answer, VpnError> {
@@ -60,8 +70,20 @@ impl Client {
         answered.await.map_err(|_| closed())
     }
 
+    /// The status, updated on every change. The sink is registered before
+    /// the latest status is read, and the reader publishes a status before
+    /// it serves new sinks, so no change falls between the two.
     pub fn status(&self) -> Subscribed<VpnStatus> {
-        self.status.clone()
+        let (status, sink) = subscribed(VpnStatus::Disconnected(None));
+        if self.sinks.send(sink.clone()).is_ok() {
+            sink.set(self.latest.borrow().clone());
+        }
+        status
+    }
+
+    /// The latest status.
+    pub fn latest(&self) -> VpnStatus {
+        self.latest.borrow().clone()
     }
 }
 
@@ -103,7 +125,13 @@ fn write(
 }
 
 /// Publishes each status and hands each answer to its request.
-fn read(stream: UnixStream, sink: &SubscribedSink<VpnStatus>, pending: &mpsc::Receiver<Pending>) {
+fn read(
+    stream: UnixStream,
+    latest: &watch::Sender<VpnStatus>,
+    new_sinks: &mpsc::Receiver<SubscribedSink<VpnStatus>>,
+    pending: &mpsc::Receiver<Pending>,
+) {
+    let mut sinks = Vec::new();
     let mut waiting = HashMap::new();
     for line in BufReader::new(stream).lines() {
         let event = match line.map(|line| serde_json::from_str::<Event>(&line)) {
@@ -118,14 +146,19 @@ fn read(stream: UnixStream, sink: &SubscribedSink<VpnStatus>, pending: &mpsc::Re
             }
         };
         match event {
-            Event::Status(status) => sink.set(status),
+            Event::Status(status) => {
+                latest.send_replace(status.clone());
+                sinks.extend(new_sinks.try_iter());
+                for sink in &sinks {
+                    sink.set(status.clone());
+                }
+            }
             Event::Answer { id, answer } => {
                 waiting.extend(pending.try_iter());
-                match waiting.remove(&id) {
-                    Some(sender) => {
-                        let _ = sender.send(answer);
-                    }
-                    None => tracing::error!(id, "the VPN service answered an unknown request"),
+                if let Some(sender) = waiting.remove(&id) {
+                    let _ = sender.send(answer);
+                } else {
+                    tracing::error!(id, "the VPN service answered an unknown request");
                 }
             }
         }

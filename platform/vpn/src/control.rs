@@ -8,14 +8,14 @@ use crate::profile::ProfileOptions;
 use crate::{Disconnect, Traffic, VpnStatus};
 
 /// A request and the id its answer carries.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     pub id: u64,
     pub request: Request,
 }
 
 /// What the app asks the host.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     /// Connect with this config, replacing a running tunnel; answered once
     /// the tunnel connects or ends.
@@ -32,7 +32,7 @@ pub enum Request {
 
 /// What the host tells the app: every status change, unprompted, and an
 /// answer to each request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     /// The tunnel's status changed.
     Status(VpnStatus),
@@ -41,7 +41,7 @@ pub enum Event {
 }
 
 /// The answer to one request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Answer {
     /// Carried out; for a connect, the tunnel connected.
     Done,

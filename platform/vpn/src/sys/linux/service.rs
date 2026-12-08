@@ -319,7 +319,7 @@ async fn answer(
     counters: Arc<Counters>,
     answers: mpsc::UnboundedSender<Event>,
 ) {
-    let answer = if let Request::Traffic = request {
+    let answer = if request == Request::Traffic {
         Answer::Traffic(counters.traffic())
     } else {
         match authorize(&bus, &action, credentials).await {

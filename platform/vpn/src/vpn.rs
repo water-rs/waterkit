@@ -88,7 +88,7 @@ impl<P: Protocol> Vpn<P> {
     /// Returns why the reconnection failed.
     pub async fn set_config(&mut self, config: P::Config) -> Result<(), VpnError> {
         self.profile.config = config;
-        match self.client.status().snapshot() {
+        match self.client.latest() {
             VpnStatus::Disconnected(_) | VpnStatus::Disconnecting => Ok(()),
             _ => self.connect().await,
         }

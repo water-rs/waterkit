@@ -207,6 +207,22 @@ impl Datagram for XorDatagram {
     }
 }
 
+struct Refused;
+impl Protocol for Refused {
+    type Config = ();
+}
+impl Tunnel for Refused {
+    async fn connect((): &(), _: &Network) -> Result<(Self, TunnelSettings), TunnelError> {
+        Err(TunnelError::Protocol("refused".to_owned()))
+    }
+    async fn send(&self, _: &[u8]) -> io::Result<()> {
+        unreachable!("never connects")
+    }
+    async fn recv(&self, _: &mut [u8]) -> io::Result<usize> {
+        unreachable!("never connects")
+    }
+}
+
 async fn wait_for(status: &mut watch::Receiver<VpnStatus>, want: fn(&VpnStatus) -> bool) {
     tokio::time::timeout(Duration::from_secs(5), status.wait_for(want))
         .await
@@ -323,21 +339,6 @@ async fn a_failed_first_connect_fails_without_retrying() {
         status,
         counters: Arc::default(),
     };
-    struct Refused;
-    impl Protocol for Refused {
-        type Config = ();
-    }
-    impl Tunnel for Refused {
-        async fn connect((): &(), _: &Network) -> Result<(Self, TunnelSettings), TunnelError> {
-            Err(TunnelError::Protocol("refused".to_owned()))
-        }
-        async fn send(&self, _: &[u8]) -> io::Result<()> {
-            unreachable!("never connects")
-        }
-        async fn recv(&self, _: &mut [u8]) -> io::Result<usize> {
-            unreachable!("never connects")
-        }
-    }
     let mut events = tokio_stream_from(events_rx);
     let ended = run_tunnel::<Refused, _>(&(), &mut harness.platform, &mut events, &report).await;
     assert_eq!(

@@ -97,13 +97,12 @@ enum Ended {
 }
 
 async fn next_event(events: &mut (impl Stream<Item = HostEvent> + Unpin)) -> HostEvent {
-    if let Some(event) = events.next().await {
-        event
-    } else {
-        // Every platform keeps its event source open while the tunnel runs;
-        // one ending is the platform stopping the host.
-        HostEvent::Stop(Disconnect::System)
-    }
+    // Every platform keeps its event source open while the tunnel runs;
+    // one ending is the platform stopping the host.
+    events
+        .next()
+        .await
+        .unwrap_or(HostEvent::Stop(Disconnect::System))
 }
 
 /// Runs a [`Tunnel`] until it stops, returning why.

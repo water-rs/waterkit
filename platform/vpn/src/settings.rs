@@ -86,8 +86,7 @@ impl TunnelSettings {
     /// Routes every IPv4 and IPv6 destination through the tunnel.
     #[must_use]
     pub fn default_route(self) -> Self {
-        self.route(Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).expect("a zero prefix is valid"))
-            .route(Ipv6Net::new(Ipv6Addr::UNSPECIFIED, 0).expect("a zero prefix is valid"))
+        self.route(Ipv4Net::default()).route(Ipv6Net::default())
     }
 
     /// Routes `network` through the tunnel.

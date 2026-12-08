@@ -141,7 +141,7 @@ impl LinuxPlatform {
         Ok(())
     }
 
-    async fn create_device(&mut self) -> Result<(TunDevice, u32), TunnelError> {
+    async fn create_device(&self) -> Result<(TunDevice, u32), TunnelError> {
         let device = tun_rs::DeviceBuilder::new()
             .name(DEVICE_NAME)
             .build_async()

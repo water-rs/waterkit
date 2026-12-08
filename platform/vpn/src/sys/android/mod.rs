@@ -1,5 +1,9 @@
 //! Android: a `VpnService` in the app's process runs the tunnel.
 
+pub mod client;
+mod host;
+pub mod service;
+
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;

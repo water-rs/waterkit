@@ -18,7 +18,7 @@ use crate::{Disconnect, TunnelError, VpnStatus};
 
 /// A platform the service creates for each connection and tears down after
 /// it.
-pub trait ServicePlatform: Platform + Sized {
+pub trait ServicePlatform: Platform + Sized + 'static {
     /// Prepares the platform for a tunnel following `path`.
     fn open(
         path: watch::Receiver<ConnectivityInfo>,

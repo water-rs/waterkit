@@ -164,7 +164,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     futures::executor::block_on(async {
         let vpn = Vpn::<WireGuard>::open(Profile::new("WireGuard example", config)).await?;
         vpn.connect().await?;
-        tracing::info!(status = ?vpn.status().snapshot(), "connected; press Enter to disconnect");
+        tracing::info!("connected; press Enter to disconnect");
         io::stdin().read_line(&mut String::new())?;
         tracing::info!(traffic = ?vpn.traffic().await?, "disconnecting");
         vpn.disconnect().await?;

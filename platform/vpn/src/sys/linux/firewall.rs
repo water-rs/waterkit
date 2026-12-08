@@ -1,7 +1,5 @@
-//! The nftables table that blocks traffic outside the tunnel and steers apps
-//! around it. It is written as nft's own syntax: the JSON interface of the
-//! nft releases distributions ship (1.0.2 on Ubuntu 22.04) cannot express a
-//! `socket cgroupv2` match.
+//! The nftables table that blocks traffic outside the tunnel, written in
+//! nft's own syntax from a template.
 
 use std::process::Stdio;
 
@@ -42,40 +40,24 @@ impl Lan {
     }
 }
 
-/// Which processes the routing policy steers around the tunnel: those in
-/// `cgroup`, or with `only`, every process outside it.
-#[derive(Debug, Clone)]
-pub struct Split {
-    /// The cgroup's path below the cgroup2 root, without a leading slash.
-    pub cgroup: String,
-    /// The path's depth, which nft needs to resolve it.
-    pub level: usize,
-    /// Whether the cgroup holds the apps that use the tunnel, rather than
-    /// the apps that bypass it.
-    pub only: bool,
-}
-
 /// The table's contents.
 #[derive(Debug, Template)]
 #[template(path = "linux/firewall.nft", escape = "none")]
 pub struct Rules<'a> {
     /// The TUN device's name.
     pub device: &'a str,
-    /// Drop outgoing traffic that neither enters the tunnel nor goes to
-    /// these networks.
-    pub block: Option<Lan>,
-    /// Steer these processes' traffic around the tunnel.
-    pub split: Option<&'a Split>,
+    /// Drop outgoing traffic that neither enters the tunnel, nor carries the
+    /// mark, nor goes to these networks.
+    pub lan: Lan,
     /// The mark that routes traffic around the tunnel.
     pub mark: u32,
 }
 
 impl<'a> Rules<'a> {
-    pub const fn new(device: &'a str, block: Option<Lan>, split: Option<&'a Split>) -> Self {
+    pub const fn new(device: &'a str, lan: Lan) -> Self {
         Self {
             device,
-            block,
-            split,
+            lan,
             mark: TUNNEL_BYPASS_MARK,
         }
     }

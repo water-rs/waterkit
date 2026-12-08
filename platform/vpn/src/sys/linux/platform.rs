@@ -14,7 +14,7 @@ use super::split::Splitter;
 use super::{Protector, TUNNEL_BYPASS_MARK};
 use crate::host::{Device, Platform};
 use crate::profile::ProfileOptions;
-use crate::{Network, TunnelError, TunnelSettings};
+use crate::{AppFilter, Network, TunnelError, TunnelSettings};
 
 /// The routing table the tunnel's routes live in. The value only has to be
 /// a table nothing else uses; wg-quick picks its fwmark for the same role.
@@ -52,12 +52,11 @@ pub struct LinuxPlatform {
     path: tokio::sync::watch::Receiver<waterkit_system::ConnectivityInfo>,
     secret: Option<Vec<u8>>,
     options: ProfileOptions,
-    /// The service's unit name without `.service`, which names the units
-    /// per-app routing starts.
-    unit: String,
     rules: bool,
     /// Whether the firewall table is installed.
     firewall: bool,
+    /// The app filter `splitter` routes.
+    filter: Option<AppFilter>,
     splitter: Option<Splitter>,
 }
 
@@ -70,7 +69,6 @@ impl LinuxPlatform {
         path: tokio::sync::watch::Receiver<waterkit_system::ConnectivityInfo>,
         secret: Option<Vec<u8>>,
         options: ProfileOptions,
-        unit: String,
     ) -> Result<Self, TunnelError> {
         let (connection, netlink, _) =
             rtnetlink::new_connection().map_err(|error| platform_error("netlink", error))?;
@@ -82,9 +80,9 @@ impl LinuxPlatform {
             path,
             secret,
             options,
-            unit,
             rules: false,
             firewall: false,
+            filter: None,
             splitter: None,
         })
     }
@@ -99,6 +97,7 @@ impl LinuxPlatform {
             self.firewall = false;
         }
         self.splitter = None;
+        self.filter = None;
         if self.rules {
             if let Err(error) = self.delete_rules().await {
                 tracing::error!(%error, "removing the tunnel's routing rules failed");
@@ -152,38 +151,35 @@ impl LinuxPlatform {
         Ok(())
     }
 
-    /// Installs the firewall table the profile and `settings` call for:
-    /// the kill switch, per-app routing, both or neither.
+    /// Attaches per-app routing for `settings`' app filter and installs the
+    /// kill switch when the profile blocks traffic outside the tunnel.
     async fn apply_firewall(
         &mut self,
         device: &TunDevice,
         settings: &TunnelSettings,
     ) -> Result<(), TunnelError> {
-        match (settings.app_filter(), &self.splitter) {
-            (Some(filter), Some(splitter)) => splitter.retarget(filter),
-            (Some(filter), None) => {
-                self.splitter =
-                    Some(Splitter::start(self.resolved.bus(), &self.unit, filter).await?);
-            }
-            (None, _) => self.splitter = None,
+        if settings.app_filter() != self.filter.as_ref() {
+            // Detach the old program before the new one attaches.
+            self.splitter = None;
+            self.splitter = settings.app_filter().map(Splitter::start).transpose()?;
+            self.filter = settings.app_filter().cloned();
         }
-        let block = self
+        let Some(lan) = self
             .options
             .block_outside_tunnel
-            .then(|| Lan::new(self.options.allow_lan));
-        let split = self.splitter.as_ref().map(Splitter::split);
-        if block.is_none() && split.is_none() {
+            .then(|| Lan::new(self.options.allow_lan))
+        else {
             if self.firewall {
                 firewall::remove().await?;
                 self.firewall = false;
             }
             return Ok(());
-        }
+        };
         let name = device
             .device
             .name()
             .map_err(|error| platform_error("reading the TUN device name", error))?;
-        firewall::apply(&Rules::new(&name, block, split)).await?;
+        firewall::apply(&Rules::new(&name, lan)).await?;
         self.firewall = true;
         Ok(())
     }

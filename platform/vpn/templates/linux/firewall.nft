@@ -3,7 +3,6 @@
 table inet waterkit_vpn
 delete table inet waterkit_vpn
 table inet waterkit_vpn {
-{%- if let Some(lan) = block %}
 	chain output {
 		type filter hook output priority filter; policy drop;
 		oifname "lo" accept
@@ -16,15 +15,4 @@ table inet waterkit_vpn {
 		ip6 daddr {{ network }} accept
 {%- endfor %}
 	}
-{%- endif %}
-{%- if let Some(split) = split %}
-	chain split {
-		type route hook output priority mangle; policy accept;
-		socket cgroupv2 level {{ split.level }} {% if split.only %}!= {% endif %}"{{ split.cgroup }}" meta mark set {{ mark }}
-	}
-	chain split_nat {
-		type nat hook postrouting priority srcnat; policy accept;
-		meta mark {{ mark }} oifname != "{{ device }}" masquerade
-	}
-{%- endif %}
 }

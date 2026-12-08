@@ -33,7 +33,7 @@ windows = { workspace = true, features = ["Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
-netlink-sys = { version = "0.9.0", default-features = false, features = ["tokio_socket"] }
+aya = { version = "0.16.0", default-features = false }
 rtnetlink = { version = "0.24.0", default-features = false, features = ["tokio_socket"] }
 tokio = { workspace = true, default-features = false, features = ["process", "io-util"] }
 tracing-subscriber = { workspace = true, default-features = false, features = ["fmt", "env-filter", "std"] }
@@ -49,13 +49,13 @@ tracing-subscriber.workspace = true
 
 # The Linux host: the systemd service `water package` installs. It runs as
 # root, because systemd-resolved refuses the D-Bus connection of a
-# DynamicUser service, with CAP_NET_ADMIN for the device, routes and firewall,
-# and CAP_SYS_PTRACE to read other users' `/proc/<pid>/exe` for per-app
-# routing (ptrace access mode checks apply even to root without it).
+# DynamicUser service, with CAP_NET_ADMIN for the device, routes, firewall
+# and cgroup attachment, and CAP_BPF and CAP_PERFMON for the per-app BPF
+# program, which reads the current task (`bpf_get_current_task`).
 [[package.metadata.waterui.service]]
 name = "vpn"
 entry = "waterkit_vpn_service_main"
 description = "VPN tunnel"
-linux.capabilities = ["CAP_NET_ADMIN", "CAP_SYS_PTRACE"]
+linux.capabilities = ["CAP_NET_ADMIN", "CAP_BPF", "CAP_PERFMON"]
 linux.user = "root"
 linux.polkit-message = "Authentication is required to control the VPN"

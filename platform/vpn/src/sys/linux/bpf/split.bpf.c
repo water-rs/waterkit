@@ -9,8 +9,21 @@
 // against the running kernel's BTF, so the field reads below work on every
 // kernel whatever its struct layouts.
 
-#include <linux/bpf.h>
-#include <linux/types.h>
+// The uapi definitions used, from `linux/bpf.h`, declared here so the
+// program builds without a target's kernel headers. They are kernel ABI and
+// never change: the verifier maps `struct bpf_sock` offsets itself.
+typedef unsigned char __u8;
+typedef unsigned int __u32;
+typedef long long __s64;
+typedef unsigned long long __u64;
+#define BPF_MAP_TYPE_HASH 1
+struct bpf_sock {
+	__u32 bound_dev_if;
+	__u32 family;
+	__u32 type;
+	__u32 protocol;
+	__u32 mark;
+};
 
 #define SEC(name) __attribute__((section(name), used))
 #define __uint(name, val) int (*name)[val]

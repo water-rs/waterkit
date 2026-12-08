@@ -34,11 +34,6 @@ fn resolved_error(error: impl std::fmt::Display) -> TunnelError {
 }
 
 impl Resolved {
-    /// The system bus connection.
-    pub(crate) fn bus(&self) -> &zbus::Connection {
-        self.manager.inner().connection()
-    }
-
     pub(crate) async fn connect() -> Result<Self, TunnelError> {
         let bus = zbus::Connection::system().await.map_err(resolved_error)?;
         let manager = ManagerProxy::new(&bus).await.map_err(resolved_error)?;

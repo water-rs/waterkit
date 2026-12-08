@@ -148,7 +148,7 @@ impl Client {
         }
     }
 
-    /// Waits until the status is connected or disconnected after `since`.
+    /// Waits for the next connected or disconnected status.
     async fn settled(&self) -> Answer {
         let mut latest = self.latest.clone();
         latest.mark_unchanged();
@@ -165,26 +165,41 @@ impl Client {
         }
     }
 
-    fn call(&self, method: &'static jni::strings::JNIStr, args: &[&str], optional: &[Option<&str>]) -> Result<(), VpnError> {
+    /// `VpnClient.start(profile, config, options, title, body)`.
+    fn start(&self, config: &str, options: &str, title: Option<&str>, body: Option<&str>) -> Result<(), VpnError> {
         with_android_context(|env, _| {
-            let mut values = Vec::new();
-            for arg in args {
-                values.push(JObject::from(env.new_string(arg).map_err(|error| platform("a string", error))?));
-            }
-            for arg in optional {
-                values.push(match arg {
-                    Some(arg) => JObject::from(env.new_string(arg).map_err(|error| platform("a string", error))?),
-                    None => JObject::null(),
-                });
-            }
-            let jvalues: Vec<JValue<'_>> = values.iter().map(JValue::Object).collect();
-            let signature = match jvalues.len() {
-                0 => jni_sig!("()V"),
-                _ => jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+            let mut text = |value: Option<&str>| -> Result<JObject<'_>, VpnError> {
+                value.map_or(Ok(JObject::null()), |value| {
+                    env.new_string(value)
+                        .map(JObject::from)
+                        .map_err(|error| platform("a string", error))
+                })
             };
-            env.call_method(&*self.helper, method, signature, &jvalues)
+            let values = [
+                text(Some(&self.profile))?,
+                text(Some(config))?,
+                text(Some(options))?,
+                text(title)?,
+                text(body)?,
+            ];
+            let arguments: Vec<JValue<'_>> = values.iter().map(JValue::Object).collect();
+            env.call_method(
+                &*self.helper,
+                jni_str!("start"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+                &arguments,
+            )
+            .map(drop)
+            .map_err(|error| platform("VpnClient.start", error))
+        })
+    }
+
+    /// `VpnClient.stop()`.
+    fn stop(&self) -> Result<(), VpnError> {
+        with_android_context(|env, _| {
+            env.call_method(&*self.helper, jni_str!("stop"), jni_sig!("()V"), &[])
                 .map(drop)
-                .map_err(|error| platform(&format!("VpnClient.{method}"), error))
+                .map_err(|error| platform("VpnClient.stop", error))
         })
     }
 
@@ -205,10 +220,11 @@ impl Client {
                     .map_err(|error| VpnError::Config(error.to_string()))?;
                 let notice = options.notice.as_ref();
                 let settled = self.settled();
-                self.call(
-                    jni_str!("start"),
-                    &[&self.profile, &config.to_string(), &options_json],
-                    &[notice.map(|notice| notice.title.as_str()), notice.map(|notice| notice.body.as_str())],
+                self.start(
+                    &config.to_string(),
+                    &options_json,
+                    notice.map(|notice| notice.title.as_str()),
+                    notice.map(|notice| notice.body.as_str()),
                 )?;
                 Ok(settled.await)
             }
@@ -216,7 +232,7 @@ impl Client {
                 if matches!(self.latest(), VpnStatus::Disconnected(_)) {
                     return Ok(Answer::Done);
                 }
-                self.call(jni_str!("stop"), &[], &[])?;
+                self.stop()?;
                 let mut latest = self.latest.clone();
                 while !matches!(*latest.borrow_and_update(), VpnStatus::Disconnected(_)) {
                     if latest.changed().await.is_err() {

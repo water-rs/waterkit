@@ -18,11 +18,14 @@ pub fn connectivity_changes()
     super::follow::follow(os::watch(), connectivity)
 }
 
+pub use os::NetworkId;
+
 async fn connectivity() -> Result<ConnectivityInfo, SystemError> {
-    let transport = os::transport().await?;
+    let (transport, network) = os::current().await?;
     Ok(ConnectivityInfo::new(
         transport,
         transport != ConnectionType::None,
+        network,
     ))
 }
 

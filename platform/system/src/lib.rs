@@ -62,22 +62,42 @@ pub enum ConnectionType {
     None,
 }
 
+/// The network a connection runs over.
+///
+/// It is opaque: two values compare equal only while the device stays on the
+/// same network, so a move between two networks of the same type, one Wi-Fi
+/// network to another, changes it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetworkId(sys::NetworkId);
+
 /// Information about network connectivity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ConnectivityInfo {
     connection_type: ConnectionType,
     is_connected: bool,
+    network: Option<NetworkId>,
 }
 
 impl ConnectivityInfo {
     /// Create a new `ConnectivityInfo`.
     #[must_use]
-    pub(crate) const fn new(connection_type: ConnectionType, is_connected: bool) -> Self {
+    pub(crate) fn new(
+        connection_type: ConnectionType,
+        is_connected: bool,
+        network: Option<sys::NetworkId>,
+    ) -> Self {
         Self {
             connection_type,
             is_connected,
+            network: network.map(NetworkId),
         }
+    }
+
+    /// The network the connection runs over; `None` offline.
+    #[must_use]
+    pub const fn network(&self) -> Option<&NetworkId> {
+        self.network.as_ref()
     }
 
     /// The type of the current connection.
@@ -288,7 +308,11 @@ mod tests {
     use super::*;
 
     fn info(connection_type: ConnectionType) -> ConnectivityInfo {
-        ConnectivityInfo::new(connection_type, connection_type != ConnectionType::None)
+        ConnectivityInfo::new(
+            connection_type,
+            connection_type != ConnectionType::None,
+            None,
+        )
     }
 
     #[test]

@@ -246,10 +246,10 @@ impl Mover {
             .await
         {
             Ok(_) => {
-                tracing::info!(pid = tgid, exe = %exe.display(), "routing an app's process per app")
+                tracing::info!(pid = tgid, exe = %exe.display(), "routing an app's process per app");
             }
             Err(error) => {
-                tracing::error!(pid = tgid, exe = %exe.display(), %error, "moving an app's process failed")
+                tracing::error!(pid = tgid, exe = %exe.display(), %error, "moving an app's process failed");
             }
         }
     }
@@ -339,6 +339,6 @@ mod tests {
     fn a_truncated_message_ends_the_datagram() {
         let mut datagram = connector_message(PROC_EVENT_EXEC, 1);
         datagram.truncate(10);
-        assert!(exec_events(&datagram).is_empty());
+        assert_eq!(exec_events(&datagram), [] as [u32; 0]);
     }
 }

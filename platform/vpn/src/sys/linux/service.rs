@@ -55,7 +55,8 @@ enum Command {
         options: ProfileOptions,
         outcome: oneshot::Sender<Answer>,
     },
-    Disconnect,
+    /// Stop, answering once the tunnel is torn down.
+    Disconnect(oneshot::Sender<()>),
 }
 
 /// Runs the service for a [`Tunnel`](crate::Tunnel); the exit status
@@ -155,14 +156,17 @@ async fn supervise<S: Shape>(
             let _ = stop.send(HostEvent::Stop(Disconnect::User));
             let _ = task.await;
         }
-        let Command::Connect {
-            config,
-            secret,
-            options,
-            outcome,
-        } = command
-        else {
-            continue;
+        let (config, secret, options, outcome) = match command {
+            Command::Disconnect(stopped) => {
+                let _ = stopped.send(());
+                continue;
+            }
+            Command::Connect {
+                config,
+                secret,
+                options,
+                outcome,
+            } => (config, secret, options, outcome),
         };
         let config: S::Config = match serde_json::from_value(config) {
             Ok(config) => config,
@@ -351,7 +355,9 @@ async fn answer(
                     settled.await.unwrap_or(Answer::Stopped(Disconnect::System))
                 }
                 Request::Disconnect | Request::Traffic => {
-                    let _ = commands.send(Command::Disconnect);
+                    let (stopped, torn_down) = oneshot::channel();
+                    let _ = commands.send(Command::Disconnect(stopped));
+                    let _ = torn_down.await;
                     Answer::Done
                 }
             },

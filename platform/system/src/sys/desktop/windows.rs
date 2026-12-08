@@ -27,15 +27,30 @@ use windows::Win32::System::Com::{
 /// typical machine's table in one call.
 const INITIAL_ADAPTER_TABLE_BYTES: u32 = 15 * 1024;
 
+/// The network a Windows connection runs over: the internet adapter and the
+/// network it is connected to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetworkId {
+    adapter: u32,
+    network: u128,
+}
+
 #[expect(
     clippy::unused_async,
     reason = "the public signature is async on every desktop platform; Windows resolves synchronously"
 )]
-pub async fn transport() -> Result<ConnectionType, SystemError> {
+pub async fn current() -> Result<(ConnectionType, Option<NetworkId>), SystemError> {
     if !connected_to_internet()? {
-        return Ok(ConnectionType::None);
+        return Ok((ConnectionType::None, None));
     }
-    adapters::internet_transport(&adapter_table()?)
+    let (transport, adapter) = adapters::internet(&adapter_table()?)?;
+    Ok((
+        transport,
+        Some(NetworkId {
+            adapter: adapter.index,
+            network: adapter.network,
+        }),
+    ))
 }
 
 fn connected_to_internet() -> Result<bool, SystemError> {
@@ -136,6 +151,10 @@ fn adapter_table() -> Result<Vec<Adapter>, SystemError> {
             gateway = entry.Next;
         }
         table.push(Adapter {
+            // SAFETY: `IfIndex` is the union's interpretation
+            // `GetAdaptersAddresses` writes (`IP_ADAPTER_ADDRESSES_LH`).
+            index: unsafe { adapter.Anonymous1.Anonymous.IfIndex },
+            network: adapter.NetworkGuid.to_u128(),
             if_type: adapter.IfType,
             up: adapter.OperStatus == IfOperStatusUp,
             ipv4_gateway_metric: ipv4_gateway.then_some(adapter.Ipv4Metric),

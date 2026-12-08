@@ -22,6 +22,11 @@ mod if_type {
 /// One entry of the `GetAdaptersAddresses` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Adapter {
+    /// The interface index (`IfIndex`).
+    pub index: u32,
+    /// The network the interface is connected to (`NetworkGuid`), as the
+    /// GUID's 128 bits.
+    pub network: u128,
     /// IANA interface type.
     pub if_type: u32,
     /// `OperStatus` is `IfOperStatusUp`.
@@ -55,7 +60,9 @@ impl Adapter {
 ///
 /// [`SystemError::Platform`] when no adapter is up with a default gateway,
 /// which contradicts the Network List Manager.
-pub fn internet_transport(adapters: &[Adapter]) -> Result<ConnectionType, SystemError> {
+/// The adapter the lowest-metric default gateway leaves through, and its
+/// transport.
+pub fn internet(adapters: &[Adapter]) -> Result<(ConnectionType, Adapter), SystemError> {
     let adapter = adapters
         .iter()
         .filter_map(|adapter| Some((adapter.route_metric()?, adapter)))
@@ -68,7 +75,7 @@ pub fn internet_transport(adapters: &[Adapter]) -> Result<ConnectionType, System
             ))
         })?;
 
-    Ok(match adapter.if_type {
+    let transport = match adapter.if_type {
         if_type::IEEE80211 => ConnectionType::Wifi,
         if_type::ETHERNET_CSMACD => ConnectionType::Ethernet,
         if_type::WWANPP | if_type::WWANPP2 => ConnectionType::Cellular,
@@ -78,7 +85,8 @@ pub fn internet_transport(adapters: &[Adapter]) -> Result<ConnectionType, System
         // Everything else, including PPP, which carries both dial-up VPNs and
         // PPPoE broadband and so names no single transport.
         _ => ConnectionType::Other,
-    })
+    };
+    Ok((transport, *adapter))
 }
 
 #[cfg(test)]
@@ -86,18 +94,24 @@ mod tests {
     use super::*;
 
     const LOOPBACK: Adapter = Adapter {
+        index: 0,
+        network: 0,
         if_type: if_type::SOFTWARE_LOOPBACK,
         up: true,
         ipv4_gateway_metric: None,
         ipv6_gateway_metric: None,
     };
     const WIFI: Adapter = Adapter {
+        index: 0,
+        network: 0,
         if_type: if_type::IEEE80211,
         up: true,
         ipv4_gateway_metric: Some(35),
         ipv6_gateway_metric: Some(35),
     };
     const ETHERNET: Adapter = Adapter {
+        index: 0,
+        network: 0,
         if_type: if_type::ETHERNET_CSMACD,
         up: true,
         ipv4_gateway_metric: Some(25),
@@ -105,6 +119,8 @@ mod tests {
     };
     /// The Hyper-V virtual switch adapter: up, Ethernet-typed, no gateway.
     const HYPER_V: Adapter = Adapter {
+        index: 0,
+        network: 0,
         if_type: if_type::ETHERNET_CSMACD,
         up: true,
         ipv4_gateway_metric: None,
@@ -114,7 +130,7 @@ mod tests {
     #[test]
     fn wifi_is_connected_wifi() {
         assert_eq!(
-            internet_transport(&[LOOPBACK, HYPER_V, WIFI]).unwrap(),
+            internet(&[LOOPBACK, HYPER_V, WIFI]).unwrap().0,
             ConnectionType::Wifi
         );
     }
@@ -122,7 +138,7 @@ mod tests {
     #[test]
     fn ethernet_with_lower_metric_wins() {
         assert_eq!(
-            internet_transport(&[LOOPBACK, WIFI, ETHERNET]).unwrap(),
+            internet(&[LOOPBACK, WIFI, ETHERNET]).unwrap().0,
             ConnectionType::Ethernet
         );
     }
@@ -134,7 +150,7 @@ mod tests {
             ..ETHERNET
         };
         assert_eq!(
-            internet_transport(&[LOOPBACK, unplugged, WIFI]).unwrap(),
+            internet(&[LOOPBACK, unplugged, WIFI]).unwrap().0,
             ConnectionType::Wifi
         );
     }
@@ -147,7 +163,7 @@ mod tests {
             ..ETHERNET
         };
         assert_eq!(
-            internet_transport(&[WIFI, ipv6_only]).unwrap(),
+            internet(&[WIFI, ipv6_only]).unwrap().0,
             ConnectionType::Ethernet
         );
     }
@@ -155,30 +171,28 @@ mod tests {
     #[test]
     fn vpn_and_cellular_adapters() {
         let wireguard = Adapter {
+            index: 0,
+            network: 0,
             if_type: if_type::PROP_VIRTUAL,
             ipv4_gateway_metric: Some(5),
             ipv6_gateway_metric: None,
             ..WIFI
         };
-        assert_eq!(
-            internet_transport(&[WIFI, wireguard]).unwrap(),
-            ConnectionType::Vpn
-        );
+        assert_eq!(internet(&[WIFI, wireguard]).unwrap().0, ConnectionType::Vpn);
         let modem = Adapter {
+            index: 0,
+            network: 0,
             if_type: if_type::WWANPP2,
             ..WIFI
         };
-        assert_eq!(
-            internet_transport(&[modem]).unwrap(),
-            ConnectionType::Cellular
-        );
+        assert_eq!(internet(&[modem]).unwrap().0, ConnectionType::Cellular);
     }
 
     #[test]
     fn loopback_or_virtual_only_machine_has_no_internet_adapter() {
         // The loopback and a gateway-less virtual switch cannot carry the
         // internet connection the Network List Manager reported.
-        assert!(internet_transport(&[LOOPBACK, HYPER_V]).is_err());
-        assert!(internet_transport(&[]).is_err());
+        assert!(internet(&[LOOPBACK, HYPER_V]).is_err());
+        assert!(internet(&[]).is_err());
     }
 }

@@ -1,4 +1,4 @@
-//! `Network.framework` path monitoring via in-crate declarations of the seven
+//! `Network.framework` path monitoring via in-crate declarations of the
 //! C functions used (`objc2-network` is unreleased and a git pin would drag a
 //! second copy of `objc2`/`block2`/`objc2-encode` into every consumer).
 
@@ -76,7 +76,75 @@ unsafe extern "C-unwind" {
     fn nw_path_get_status(path: *mut NwPath) -> NwPathStatusT;
     fn nw_path_uses_interface_type(path: *mut NwPath, interface_type: NwInterfaceTypeT) -> bool;
     /// `nw_release` (`nw_object.h`): releases a `Network.framework` object.
+    fn nw_path_enumerate_interfaces(
+        path: *mut NwPath,
+        enumerate_block: &Block<dyn Fn(*mut c_void) -> u8 + '_>,
+    );
+    fn nw_path_enumerate_gateways(
+        path: *mut NwPath,
+        enumerate_block: &Block<dyn Fn(*mut c_void) -> u8 + '_>,
+    );
+    fn nw_interface_get_name(interface: *mut c_void) -> *const core::ffi::c_char;
+    fn nw_endpoint_copy_address_string(endpoint: *mut c_void) -> *mut core::ffi::c_char;
     fn nw_release(object: *mut c_void);
+}
+
+unsafe extern "C" {
+    fn free(pointer: *mut c_void);
+}
+
+/// The path's network: its first interface, the one traffic prefers
+/// (`nw_path_enumerate_interfaces` lists them in order of preference), and
+/// the gateways it routes through.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetworkId {
+    interface: String,
+    gateways: Vec<String>,
+}
+
+/// What an enumeration block returns: C `bool`, one byte holding 0 or 1,
+/// which `u8` matches (objc2 gives `bool` no block encoding).
+const STOP: u8 = 0;
+const CONTINUE: u8 = 1;
+
+/// Reads the network of a satisfied path.
+fn read_network(path: *mut NwPath) -> NetworkId {
+    let interface = std::cell::RefCell::new(String::new());
+    let first_interface = block2::StackBlock::new(|candidate: *mut c_void| {
+        // SAFETY: the enumeration passes a live `nw_interface_t`, whose name
+        // is a NUL-terminated string it owns for the duration of the call.
+        let name = unsafe { core::ffi::CStr::from_ptr(nw_interface_get_name(candidate)) };
+        *interface.borrow_mut() = name.to_string_lossy().into_owned();
+        STOP
+    });
+    let gateways = std::cell::RefCell::new(Vec::new());
+    let every_gateway = block2::StackBlock::new(|endpoint: *mut c_void| {
+        // SAFETY: the enumeration passes a live `nw_endpoint_t`; the copy is
+        // a malloc'd NUL-terminated string, or null for an endpoint without
+        // an address, which this call frees.
+        unsafe {
+            let address = nw_endpoint_copy_address_string(endpoint);
+            if !address.is_null() {
+                gateways.borrow_mut().push(
+                    core::ffi::CStr::from_ptr(address)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                free(address.cast());
+            }
+        }
+        CONTINUE
+    });
+    // SAFETY: `path` is the live path the update handler received, and the
+    // enumerations call their blocks synchronously before returning.
+    unsafe {
+        nw_path_enumerate_interfaces(path, &first_interface);
+        nw_path_enumerate_gateways(path, &every_gateway);
+    }
+    NetworkId {
+        interface: interface.into_inner(),
+        gateways: gateways.into_inner(),
+    }
 }
 
 unsafe extern "C-unwind" {
@@ -123,8 +191,14 @@ impl PathMonitor {
             .ok_or_else(|| SystemError::Platform("nw_path_monitor_create returned null".into()))?;
         let queue = DispatchQueue::new("waterkit.system.connectivity", DispatchQueueAttr::SERIAL);
         let update_handler = RcBlock::new(move |path: *mut c_void| {
-            let (connection_type, is_connected) = read_path(path.cast::<NwPath>());
-            report(ConnectivityInfo::new(connection_type, is_connected));
+            let path = path.cast::<NwPath>();
+            let (connection_type, is_connected) = read_path(path);
+            let network = is_connected.then(|| read_network(path));
+            report(ConnectivityInfo::new(
+                connection_type,
+                is_connected,
+                network,
+            ));
         });
         let ptr = monitor.as_ptr();
         // SAFETY: the monitor copies `update_handler` and invokes it only on

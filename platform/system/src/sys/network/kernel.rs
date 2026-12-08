@@ -8,6 +8,7 @@
 
 use crate::{ConnectionType, SystemError};
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 /// The IPv4 routing table.
@@ -54,7 +55,7 @@ pub trait KernelFiles {
 ///
 /// [`SystemError::Platform`] when a table cannot be read or has a shape this
 /// parser does not know.
-pub fn transport(files: &impl KernelFiles) -> Result<ConnectionType, SystemError> {
+pub fn internet(files: &impl KernelFiles) -> Result<(ConnectionType, Option<Route>), SystemError> {
     let mut routes = parse_ipv4_default_routes(&read(files, Path::new(IPV4_ROUTES))?)?;
     // A kernel booted with IPv6 disabled has no IPv6 routing table at all, so
     // there are no IPv6 routes to consider.
@@ -69,17 +70,34 @@ pub fn transport(files: &impl KernelFiles) -> Result<ConnectionType, SystemError
     for route in &routes {
         let link = Link::read(files, &route.interface)?;
         if link.passes_traffic() {
-            return Ok(link.transport);
+            return Ok((
+                link.transport,
+                Some(Route {
+                    interface: route.interface.clone(),
+                    gateway: route.gateway,
+                }),
+            ));
         }
     }
-    Ok(ConnectionType::None)
+    Ok((ConnectionType::None, None))
 }
 
 /// A usable default route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DefaultRoute {
     interface: String,
+    gateway: Option<IpAddr>,
     metric: u32,
+}
+
+/// The default route the connection leaves through: its interface and its
+/// next hop, `None` for an on-link default route.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Route {
+    /// The interface's name.
+    pub interface: String,
+    /// The next hop.
+    pub gateway: Option<IpAddr>,
 }
 
 /// Default routes from `/proc/net/route`, located by the table's own header.
@@ -96,9 +114,10 @@ fn parse_ipv4_default_routes(table: &str) -> Result<Vec<DefaultRoute>, SystemErr
             .position(|column| *column == name)
             .ok_or_else(|| malformed(IPV4_ROUTES, &format!("the header has no {name} column")))
     };
-    let (interface, destination, flags, metric, mask) = (
+    let (interface, destination, gateway, flags, metric, mask) = (
         column("Iface")?,
         column("Destination")?,
+        column("Gateway")?,
         column("Flags")?,
         column("Metric")?,
         column("Mask")?,
@@ -113,8 +132,12 @@ fn parse_ipv4_default_routes(table: &str) -> Result<Vec<DefaultRoute>, SystemErr
         let is_default =
             hex(IPV4_ROUTES, fields[destination])? == 0 && hex(IPV4_ROUTES, fields[mask])? == 0;
         if is_default && is_usable_route(hex(IPV4_ROUTES, fields[flags])?) {
+            // The kernel prints the address's network-order bytes as a host
+            // integer (`%08X`), so the host's byte order recovers them.
+            let gateway = Ipv4Addr::from(hex(IPV4_ROUTES, fields[gateway])?.to_ne_bytes());
             routes.push(DefaultRoute {
                 interface: fields[interface].to_owned(),
+                gateway: (!gateway.is_unspecified()).then_some(IpAddr::V4(gateway)),
                 metric: fields[metric]
                     .parse()
                     .map_err(|_| malformed(IPV4_ROUTES, &format!("metric in row {row:?}")))?,
@@ -132,7 +155,18 @@ fn parse_ipv6_default_routes(table: &str) -> Result<Vec<DefaultRoute>, SystemErr
     let mut routes = Vec::new();
     for row in table.lines().filter(|row| !row.trim().is_empty()) {
         let fields: Vec<&str> = row.split_whitespace().collect();
-        let &[destination, prefix, _, _, _, metric, _, _, flags, interface] = fields.as_slice()
+        let &[
+            destination,
+            prefix,
+            _,
+            _,
+            next_hop,
+            metric,
+            _,
+            _,
+            flags,
+            interface,
+        ] = fields.as_slice()
         else {
             return Err(malformed(IPV6_ROUTES, &format!("row {row:?}")));
         };
@@ -140,8 +174,12 @@ fn parse_ipv6_default_routes(table: &str) -> Result<Vec<DefaultRoute>, SystemErr
             && destination.len() == 32
             && destination.bytes().all(|digit| digit == b'0');
         if is_default && is_usable_route(hex(IPV6_ROUTES, flags)?) {
+            let next_hop = u128::from_str_radix(next_hop, 16)
+                .map(Ipv6Addr::from)
+                .map_err(|_| malformed(IPV6_ROUTES, &format!("next hop in row {row:?}")))?;
             routes.push(DefaultRoute {
                 interface: interface.to_owned(),
+                gateway: (!next_hop.is_unspecified()).then_some(IpAddr::V6(next_hop)),
                 metric: hex(IPV6_ROUTES, metric)?,
             });
         }
@@ -384,7 +422,7 @@ mod tests {
         }
 
         fn transport(&self) -> Result<ConnectionType, SystemError> {
-            transport(self)
+            internet(self).map(|(transport, _)| transport)
         }
     }
 
@@ -416,6 +454,42 @@ mod tests {
         let machine =
             Machine::new(&[ipv4_default("enp3s0", 100)], Some(&[])).interface("enp3s0", &ETHERNET);
         assert_eq!(machine.transport().unwrap(), ConnectionType::Ethernet);
+    }
+
+    /// A move between two interfaces of the same type keeps the transport
+    /// and changes the route, which is the network's identity.
+    #[test]
+    fn moving_between_two_ethernet_ports_changes_the_route() {
+        let on = |interface: &str| {
+            Machine::new(&[ipv4_default(interface, 100)], Some(&[]))
+                .interface("enp3s0", &ETHERNET)
+                .interface("enp4s0", &ETHERNET)
+        };
+        let (first_transport, first) = internet(&on("enp3s0")).unwrap();
+        let (second_transport, second) = internet(&on("enp4s0")).unwrap();
+        assert_eq!(first_transport, ConnectionType::Ethernet);
+        assert_eq!(second_transport, ConnectionType::Ethernet);
+        assert_ne!(first, second);
+        assert_eq!(second.unwrap().interface, "enp4s0");
+    }
+
+    #[test]
+    fn the_route_carries_its_gateway() {
+        let machine =
+            Machine::new(&[ipv4_default("enp3s0", 100)], Some(&[])).interface("enp3s0", &ETHERNET);
+        let route = internet(&machine).unwrap().1.unwrap();
+        // `0101A8C0` is 192.168.1.1 in the host order of the little-endian
+        // machines these tables are captured from.
+        let expected = if cfg!(target_endian = "little") {
+            Ipv4Addr::new(192, 168, 1, 1)
+        } else {
+            Ipv4Addr::new(1, 1, 168, 192)
+        };
+        assert_eq!(route.gateway, Some(IpAddr::V4(expected)));
+        let ipv6_only =
+            Machine::new(&[], Some(&[ipv6_default("enp3s0", 100)])).interface("enp3s0", &ETHERNET);
+        let route = internet(&ipv6_only).unwrap().1.unwrap();
+        assert_eq!(route.gateway, Some(IpAddr::V6("fe80::1".parse().unwrap())));
     }
 
     #[test]

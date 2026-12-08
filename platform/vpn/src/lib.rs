@@ -40,6 +40,14 @@ pub mod __private {
     #[cfg(target_os = "linux")]
     pub use crate::sys::linux::service::{datagram_main, tunnel_main};
 
+    /// What the Android arm of `export!` names.
+    #[cfg(target_os = "android")]
+    pub mod android {
+        pub use jni;
+
+        pub use crate::sys::android::service::{revoke, start, stop, traffic};
+    }
+
     /// What the Apple arm of `export!` names.
     #[cfg(target_vendor = "apple")]
     pub mod apple {

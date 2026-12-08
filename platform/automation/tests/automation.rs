@@ -23,31 +23,9 @@
 
 use libtest_mimic::{Arguments, Trial};
 
-fn main() {
-    #[cfg(target_os = "macos")]
-    if let Some(display) = std::env::var_os(mac::TARGET_DISPLAY) {
-        mac::log_to_stderr("automation=trace");
-        mac::serve_target_window(&display);
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(display) = std::env::var_os(mac::OVERLAY_DISPLAY) {
-        mac::log_to_stderr("automation=trace");
-        mac::serve_overlay_window(&display);
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(display) = std::env::var_os(mac::FORM_DISPLAY) {
-        mac::log_to_stderr("automation=trace");
-        mac::serve_form_window(&display);
-        return;
-    }
-    let mut arguments = Arguments::from_args();
-    arguments.test_threads = Some(1);
-    #[cfg(target_os = "macos")]
-    mac::log_to_stderr("waterkit_automation=trace,automation=trace");
-    #[cfg(target_os = "macos")]
-    let trials = vec![
+#[cfg(target_os = "macos")]
+fn trials() -> Vec<Trial> {
+    vec![
         Trial::test(
             "a_click_and_keys_reach_a_window_on_a_virtual_display",
             || {
@@ -77,6 +55,13 @@ fn main() {
             "displays_back_to_back_each_leave_the_main_display_to_the_user",
             || {
                 mac::displays_back_to_back_each_leave_the_main_display_to_the_user();
+                Ok(())
+            },
+        ),
+        Trial::test(
+            "an_hdr_virtual_display_comes_online_with_hidpi_mode",
+            || {
+                mac::an_hdr_virtual_display_comes_online_with_hidpi_mode();
                 Ok(())
             },
         ),
@@ -117,9 +102,38 @@ fn main() {
             mac::a_stale_or_unknown_element_reference_is_refused();
             Ok(())
         }),
-    ];
-    #[cfg(not(target_os = "macos"))]
-    let trials: Vec<Trial> = Vec::new();
+    ]
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn trials() -> Vec<Trial> {
+    Vec::new()
+}
+
+fn main() {
+    #[cfg(target_os = "macos")]
+    if let Some(display) = std::env::var_os(mac::TARGET_DISPLAY) {
+        mac::log_to_stderr("automation=trace");
+        mac::serve_target_window(&display);
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(display) = std::env::var_os(mac::OVERLAY_DISPLAY) {
+        mac::log_to_stderr("automation=trace");
+        mac::serve_overlay_window(&display);
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(display) = std::env::var_os(mac::FORM_DISPLAY) {
+        mac::log_to_stderr("automation=trace");
+        mac::serve_form_window(&display);
+        return;
+    }
+    let mut arguments = Arguments::from_args();
+    arguments.test_threads = Some(1);
+    #[cfg(target_os = "macos")]
+    mac::log_to_stderr("waterkit_automation=trace,automation=trace");
+    let trials = trials();
     libtest_mimic::run(&arguments, trials).exit();
 }
 
@@ -162,9 +176,9 @@ mod mac {
     use serde::de::DeserializeOwned;
     use serde::{Deserialize, Serialize};
     use waterkit_automation::{
-        Code, DisplayHost, Element, ElementRef, Elements, Error, Input, KeyDown, KeyUp,
-        LaunchConfig, LaunchedApplication, ListedWindow, MouseButton, MouseDown, MouseUp, Point,
-        Rect, Text, VirtualDisplay, VirtualDisplayConfig,
+        Code, DisplayHost, DynamicRange, Element, ElementRef, Elements, Error, Input, KeyDown,
+        KeyUp, LaunchConfig, LaunchedApplication, ListedWindow, MouseButton, MouseDown, MouseUp,
+        Point, Rect, Text, VirtualDisplay, VirtualDisplayConfig,
     };
 
     /// Set to a display id, this binary opens the target window on that
@@ -943,6 +957,58 @@ mod mac {
                 bounds: CGDisplayBounds(id),
             })
             .collect()
+    }
+
+    /// A `HiDPI` HDR virtual display comes online in 2x `HiDPI` mode with EDR headroom.
+    pub fn an_hdr_virtual_display_comes_online_with_hidpi_mode() {
+        let mtm = MainThreadMarker::new().expect("libtest-mimic runs one thread on main");
+        log_macos_version();
+        let config = VirtualDisplayConfig::new(
+            "waterkit automation hdr test",
+            NonZeroU32::new(1280).expect("non-zero"),
+            NonZeroU32::new(800).expect("non-zero"),
+            std::process::id(),
+        )
+        .dynamic_range(DynamicRange::Hdr)
+        .max_pixels(
+            NonZeroU32::new(2560).expect("non-zero"),
+            NonZeroU32::new(2560).expect("non-zero"),
+        );
+        let display = VirtualDisplay::new(&config, &mut DisplayHost::new(mtm))
+            .expect("the HDR virtual display comes up");
+        let bounds = CGDisplayBounds(display.id());
+        assert_eq!(
+            (bounds.size.width, bounds.size.height),
+            (1280.0, 800.0),
+            "the HDR display must be 1280x800 points"
+        );
+        let display_id = display.id();
+        let screen = NSScreen::screens(mtm)
+            .into_iter()
+            .find(|screen| {
+                let desc = screen.deviceDescription();
+                desc.objectForKey(ns_string!("NSScreenNumber"))
+                    .and_then(|obj| obj.downcast::<NSNumber>().ok())
+                    .is_some_and(|num| num.unsignedIntValue() == display_id)
+            })
+            .expect("NSScreen exists for the HDR virtual display");
+        let scale = screen.backingScaleFactor();
+        let headroom = screen.maximumPotentialExtendedDynamicRangeColorComponentValue();
+        tracing::info!(
+            id = display_id,
+            scale,
+            headroom,
+            "HDR virtual display online"
+        );
+        assert!(
+            (scale - 2.0).abs() < f64::EPSILON,
+            "expected 2x HiDPI backingScaleFactor, got {scale}"
+        );
+        assert!(
+            headroom > 1.0,
+            "expected HDR virtual display EDR headroom > 1.0, got {headroom}"
+        );
+        drop(display);
     }
 
     /// While a virtual display is up the user's main display stays main and

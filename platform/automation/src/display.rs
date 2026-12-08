@@ -743,9 +743,15 @@ fn bring_up(
         && lists.registered()?.contains(&id)
         && !lists.online()?.contains(&id)
     {
-        extend(id)?;
-        extended = true;
-        changes.wait(timeout, |_| Ok(Presence::of(id)?.online))?;
+        if disable_independent_output(lists, id)? {
+            extended = true;
+            changes.wait(timeout, |_| Ok(Presence::of(id)?.online))?;
+        }
+        if !Presence::of(id)?.online {
+            extend(id)?;
+            extended = true;
+            changes.wait(timeout, |_| Ok(Presence::of(id)?.online))?;
+        }
     }
     if Presence::of(id)?.mirrored {
         unmirror(id)?;
@@ -977,6 +983,28 @@ fn verify_method_encoding(
 
 unsafe extern "C" {
     fn method_getTypeEncoding(method: *const Method) -> *const c_char;
+}
+
+/// Clears macOS 27's `IndependentOutput` (Sharing/Presentation display) flag
+/// through `SLSConfigureDisplayIndependentOutput` so `WindowServer` extends the
+/// display into the desktop topology without requiring Apple's private
+/// `com.apple.selectivesharing.session_system` entitlement.
+fn disable_independent_output(
+    lists: &DisplayLists<'_>,
+    id: CGDirectDisplayID,
+) -> Result<bool, Error> {
+    let mut called = false;
+    configure(|configuration| {
+        // SAFETY: `configure` passes a begun display configuration.
+        unsafe { lists.configure_independent_output(configuration, id, false) }.map_or(
+            ("SLSConfigureDisplayIndependentOutput", CGError::Success),
+            |status| {
+                called = true;
+                ("SLSConfigureDisplayIndependentOutput", status)
+            },
+        )
+    })?;
+    Ok(called)
 }
 
 /// `-[SLWindowMirroringManager extend:]`: the one call that brings a display

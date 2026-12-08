@@ -4,13 +4,17 @@
 use core::marker::PhantomData;
 
 use objc2_core_foundation::CGPoint;
-use objc2_core_graphics::{CGError, CGEvent, CGWindowListOption};
+use objc2_core_graphics::{
+    CGDirectDisplayID, CGDisplayConfigRef, CGError, CGEvent, CGWindowListOption,
+};
 
 use crate::error::platform;
 use crate::framework::Framework;
 use crate::{Error, topology};
 
 type DisplayListFn = unsafe extern "C" fn(u32, *mut u32, *mut u32) -> CGError;
+type ConfigureIndependentOutputFn =
+    unsafe extern "C" fn(CGDisplayConfigRef, CGDirectDisplayID, u32) -> CGError;
 
 /// `WindowServer`'s own display lists, which `CoreGraphics`' per-process
 /// view can lag behind.
@@ -18,20 +22,47 @@ type DisplayListFn = unsafe extern "C" fn(u32, *mut u32, *mut u32) -> CGError;
 pub struct DisplayLists<'a> {
     registered: DisplayListFn,
     online: DisplayListFn,
+    configure_independent_output: Option<ConfigureIndependentOutputFn>,
     _skylight: PhantomData<&'a Framework>,
 }
 
 impl<'a> DisplayLists<'a> {
     pub fn resolve(skylight: &'a Framework) -> Result<Self, Error> {
-        // SAFETY: both are `CGError (uint32_t max, CGDirectDisplayID *list,
-        // uint32_t *count)`, used only while `skylight` lives.
+        // SAFETY: `SLSGetDisplayList` and `SLSGetOnlineDisplayList` are
+        // `CGError (uint32_t max, CGDirectDisplayID *list, uint32_t *count)`;
+        // `SLSConfigureDisplayIndependentOutput` is
+        // `CGError (CGDisplayConfigRef config, CGDirectDisplayID display, uint32_t independent)`,
+        // all used only while `skylight` lives.
         unsafe {
             Ok(Self {
                 registered: skylight.function(c"SLSGetDisplayList")?,
                 online: skylight.function(c"SLSGetOnlineDisplayList")?,
+                configure_independent_output: skylight
+                    .function(c"SLSConfigureDisplayIndependentOutput")
+                    .ok(),
                 _skylight: PhantomData,
             })
         }
+    }
+
+    /// Clears `IndependentOutput` (macOS 27 Sharing/Presentation display mode)
+    /// for `display` inside a begun display configuration, when `SkyLight`
+    /// exports `SLSConfigureDisplayIndependentOutput`.
+    ///
+    /// # Safety
+    ///
+    /// `config` must be a live display configuration returned by
+    /// `CGBeginDisplayConfiguration`.
+    pub unsafe fn configure_independent_output(
+        &self,
+        config: CGDisplayConfigRef,
+        display: CGDirectDisplayID,
+        independent: bool,
+    ) -> Option<CGError> {
+        let func = self.configure_independent_output?;
+        // SAFETY: caller upholds `config` validity; signature verified against
+        // SkyLight's `SLSConfigureDisplayIndependentOutput`.
+        Some(unsafe { func(config, display, u32::from(independent)) })
     }
 
     /// The displays `WindowServer` has registered, online or not.

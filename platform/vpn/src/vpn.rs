@@ -37,10 +37,8 @@ impl<P: Protocol> Vpn<P> {
         reason = "platforms that load a saved configuration await it"
     )]
     pub async fn open(profile: Profile<P::Config>) -> Result<Self, VpnError> {
-        Ok(Self {
-            profile,
-            client: Client::connect()?,
-        })
+        let client = Client::connect(&profile.name)?;
+        Ok(Self { profile, client })
     }
 
     /// Connects, resolving once the tunnel is connected.
@@ -112,7 +110,7 @@ impl<P: Protocol> Vpn<P> {
     ///
     /// Returns an error when the host is unreachable or refuses.
     pub async fn remove(self) -> Result<(), VpnError> {
-        self.disconnect().await
+        self.client.remove().await
     }
 
     /// The tunnel's status, updated on every change.

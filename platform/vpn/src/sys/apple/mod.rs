@@ -1,5 +1,6 @@
 //! Apple: the packet tunnel provider runs the tunnel.
 
+pub mod client;
 mod device;
 mod platform;
 pub mod provider;

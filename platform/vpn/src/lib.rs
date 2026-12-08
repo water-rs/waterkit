@@ -8,7 +8,7 @@
 //! asked and counts traffic.
 
 mod capabilities;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 mod control;
 mod error;
 mod host;
@@ -18,7 +18,7 @@ mod protocol;
 mod settings;
 mod status;
 mod sys;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 mod vpn;
 
 pub use capabilities::{VpnCapabilities, capabilities};
@@ -28,7 +28,7 @@ pub use profile::{Notice, OnDemandRule, Profile};
 pub use protocol::{Datagram, Io, Protocol, Tunnel};
 pub use settings::{AppFilter, Dns, HttpProxy, IntoIpNet, TunnelSettings};
 pub use status::{Disconnect, Traffic, VpnStatus};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub use vpn::Vpn;
 
 pub use ipnet;

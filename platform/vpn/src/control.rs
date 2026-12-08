@@ -5,9 +5,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::profile::ProfileOptions;
-use crate::{Disconnect, Traffic, VpnStatus};
+use crate::{Disconnect, Traffic};
 
-/// A request and the id its answer carries.
+/// A request and the id its answer carries, on the Linux control socket.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     pub id: u64,
@@ -32,6 +33,7 @@ pub enum Request {
 
 /// What the host tells the app: every status change, unprompted, and an
 /// answer to each request.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     /// The tunnel's status changed.

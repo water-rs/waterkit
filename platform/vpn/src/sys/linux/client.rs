@@ -34,7 +34,9 @@ fn socket_path() -> Result<PathBuf, VpnError> {
 }
 
 impl Client {
-    pub fn connect() -> Result<Self, VpnError> {
+    /// Connects to the service, which runs one tunnel whatever the
+    /// profile.
+    pub fn connect(_profile: &str) -> Result<Self, VpnError> {
         let path = socket_path()?;
         let stream = UnixStream::connect(&path).map_err(|error| {
             VpnError::HostUnavailable(format!(
@@ -79,6 +81,17 @@ impl Client {
             sink.set(self.latest.borrow().clone());
         }
         status
+    }
+
+    /// Disconnects; the service keeps no configuration to remove.
+    pub async fn remove(&self) -> Result<(), VpnError> {
+        match self.request(Request::Disconnect).await? {
+            Answer::Done => Ok(()),
+            Answer::Refused(reason) => Err(VpnError::Refused(reason)),
+            Answer::Stopped(_) | Answer::Traffic(_) => Err(VpnError::Platform(
+                "the tunnel host answered a different request".to_owned(),
+            )),
+        }
     }
 
     /// The latest status.

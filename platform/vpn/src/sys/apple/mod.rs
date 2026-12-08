@@ -1,6 +1,7 @@
 //! Apple: the packet tunnel provider runs the tunnel.
 
 mod device;
+mod platform;
 mod settings;
 
 use std::io;

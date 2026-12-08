@@ -5,7 +5,8 @@
 //! which `water package` turns into the platform's tunnel host. Run as a
 //! program, the example is the app side: it connects with the config in the
 //! JSON file named by its first argument, reports the status and the
-//! traffic, and disconnects on Enter.
+//! traffic, and disconnects on Enter. `--block-outside-tunnel` and
+//! `--allow-lan` set the profile's options of the same names.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -157,12 +158,21 @@ waterkit_vpn::export!(datagram: WireGuard);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
-    let path = std::env::args()
-        .nth(1)
-        .ok_or("usage: wireguard <config.json>")?;
+    let mut args = std::env::args().skip(1);
+    let path = args
+        .next()
+        .ok_or("usage: wireguard <config.json> [--block-outside-tunnel] [--allow-lan]")?;
     let config: Config = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    let mut profile = Profile::new("WireGuard example", config);
+    for flag in args {
+        profile = match flag.as_str() {
+            "--block-outside-tunnel" => profile.block_outside_tunnel(),
+            "--allow-lan" => profile.allow_lan(),
+            other => return Err(format!("unknown flag {other}").into()),
+        };
+    }
     futures::executor::block_on(async {
-        let vpn = Vpn::<WireGuard>::open(Profile::new("WireGuard example", config)).await?;
+        let vpn = Vpn::<WireGuard>::open(profile).await?;
         vpn.connect().await?;
         tracing::info!("connected; press Enter to disconnect");
         io::stdin().read_line(&mut String::new())?;

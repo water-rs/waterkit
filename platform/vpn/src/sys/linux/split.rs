@@ -38,10 +38,12 @@ fn split_error(context: &str, error: impl std::fmt::Display) -> TunnelError {
 /// `error` with each error it was caused by, which aya keeps in `source`
 /// (the syscall's errno among them).
 fn chain(error: &dyn std::error::Error) -> String {
+    use std::fmt::Write;
+
     let mut text = error.to_string();
     let mut cause = error.source();
     while let Some(next) = cause {
-        text.push_str(&format!(": {next}"));
+        let _ = write!(text, ": {next}");
         cause = next.source();
     }
     text

@@ -94,6 +94,68 @@ macro_rules! __export_entry {
             $crate::__private::$main::<$protocol>()
         }
 
+        #[cfg(target_os = "android")]
+        const _: () = {
+            use $crate::__private::android::jni::EnvUnowned;
+            use $crate::__private::android::jni::errors::ThrowRuntimeExAndDefault;
+            use $crate::__private::android::jni::objects::{JObject, JString};
+
+            /// `WaterkitVpnService.nativeStart`.
+            #[unsafe(no_mangle)]
+            extern "system" fn Java_waterkit_vpn_WaterkitVpnService_nativeStart<'c>(
+                mut env: EnvUnowned<'c>,
+                this: JObject<'c>,
+                profile: JString<'c>,
+                config: JString<'c>,
+                _options: JString<'c>,
+            ) -> i64 {
+                env.with_env(|env| -> $crate::__private::android::jni::errors::Result<i64> {
+                    Ok($crate::__private::android::start::<$crate::__private::$shape<$protocol>>(
+                        env, &this, &profile, &config,
+                    ))
+                })
+                .resolve::<ThrowRuntimeExAndDefault>()
+            }
+
+            /// `WaterkitVpnService.nativeStop`.
+            #[unsafe(no_mangle)]
+            extern "system" fn Java_waterkit_vpn_WaterkitVpnService_nativeStop<'c>(
+                _env: EnvUnowned<'c>,
+                _this: JObject<'c>,
+                handle: i64,
+            ) {
+                // SAFETY: the service passes the handle `nativeStart`
+                // returned, once.
+                unsafe { $crate::__private::android::stop(handle) }
+            }
+
+            /// `WaterkitVpnService.nativeRevoke`.
+            #[unsafe(no_mangle)]
+            extern "system" fn Java_waterkit_vpn_WaterkitVpnService_nativeRevoke<'c>(
+                _env: EnvUnowned<'c>,
+                _this: JObject<'c>,
+                handle: i64,
+            ) {
+                // SAFETY: a live handle from `nativeStart`.
+                unsafe { $crate::__private::android::revoke(handle) }
+            }
+
+            /// `WaterkitVpnService.nativeTraffic`.
+            #[unsafe(no_mangle)]
+            extern "system" fn Java_waterkit_vpn_WaterkitVpnService_nativeTraffic<'c>(
+                mut env: EnvUnowned<'c>,
+                _this: JObject<'c>,
+                handle: i64,
+            ) -> JString<'c> {
+                env.with_env(|env| -> $crate::__private::android::jni::errors::Result<JString<'c>> {
+                    // SAFETY: a live handle from `nativeStart`.
+                    let json = unsafe { $crate::__private::android::traffic(handle) };
+                    env.new_string(json)
+                })
+                .resolve::<ThrowRuntimeExAndDefault>()
+            }
+        };
+
         #[cfg(target_vendor = "apple")]
         const _: () = {
             use __apple::objc2::{DefinedClass as _, Message as _};

@@ -5,7 +5,9 @@
 use jni::objects::{Global, JObject, JValue};
 use jni::{jni_sig, jni_str};
 use tokio::sync::watch;
-use waterkit_build::{DexHelper, NativeChannel, dex_helper, start_activity_for_result, with_android_context};
+use waterkit_build::{
+    DexHelper, NativeChannel, dex_helper, start_activity_for_result, with_android_context,
+};
 use waterkit_core::{Subscribed, SubscribedSink, subscribed};
 
 use super::service::SECRET_SERVICE;
@@ -82,16 +84,18 @@ impl Client {
             .name("waterkit-vpn status".to_owned())
             .spawn(move || {
                 while let Some(signal) = signals.blocking_recv() {
-                    let status = signal
-                        .map_err(|error| error.to_string())
-                        .and_then(|json| serde_json::from_str(&json).map_err(|error| error.to_string()));
+                    let status = signal.map_err(|error| error.to_string()).and_then(|json| {
+                        serde_json::from_str(&json).map_err(|error| error.to_string())
+                    });
                     match status {
                         Ok(status) => {
                             if forward.send(Message::Status(status)).is_err() {
                                 return;
                             }
                         }
-                        Err(error) => tracing::error!(%error, "reading the service's status failed"),
+                        Err(error) => {
+                            tracing::error!(%error, "reading the service's status failed")
+                        }
                     }
                 }
             })
@@ -128,7 +132,12 @@ impl Client {
     async fn prepare(&self) -> Result<(), VpnError> {
         let pending = with_android_context(|env, _| {
             let intent = env
-                .call_method(&*self.helper, jni_str!("prepare"), jni_sig!("()Landroid/content/Intent;"), &[])
+                .call_method(
+                    &*self.helper,
+                    jni_str!("prepare"),
+                    jni_sig!("()Landroid/content/Intent;"),
+                    &[],
+                )
                 .and_then(|value| value.l())
                 .map_err(|error| platform("VpnService.prepare", error))?;
             if intent.is_null() {
@@ -143,7 +152,9 @@ impl Client {
         };
         match pending.await {
             Ok(Some(result)) if result.is_ok() => Ok(()),
-            Ok(_) => Err(VpnError::Refused("the user did not allow the VPN".to_owned())),
+            Ok(_) => Err(VpnError::Refused(
+                "the user did not allow the VPN".to_owned(),
+            )),
             Err(error) => Err(platform("asking for VPN consent", error)),
         }
     }
@@ -166,7 +177,13 @@ impl Client {
     }
 
     /// `VpnClient.start(profile, config, options, title, body)`.
-    fn start(&self, config: &str, options: &str, title: Option<&str>, body: Option<&str>) -> Result<(), VpnError> {
+    fn start(
+        &self,
+        config: &str,
+        options: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<(), VpnError> {
         with_android_context(|env, _| {
             let mut text = |value: Option<&str>| -> Result<JObject<'_>, VpnError> {
                 value.map_or(Ok(JObject::null()), |value| {
@@ -212,8 +229,13 @@ impl Client {
             } => {
                 self.prepare().await?;
                 match secret {
-                    Some(secret) => waterkit_secret::SecretManager::set(SECRET_SERVICE, &self.profile, &secret).await,
-                    None => waterkit_secret::SecretManager::delete(SECRET_SERVICE, &self.profile).await,
+                    Some(secret) => {
+                        waterkit_secret::SecretManager::set(SECRET_SERVICE, &self.profile, &secret)
+                            .await
+                    }
+                    None => {
+                        waterkit_secret::SecretManager::delete(SECRET_SERVICE, &self.profile).await
+                    }
                 }
                 .map_err(|error| platform("storing the profile's secret failed", error))?;
                 let options_json = serde_json::to_string(&options)
@@ -244,10 +266,16 @@ impl Client {
             Request::Traffic => {
                 let json = with_android_context(|env, _| {
                     let value = env
-                        .call_method(&*self.helper, jni_str!("traffic"), jni_sig!("()Ljava/lang/String;"), &[])
+                        .call_method(
+                            &*self.helper,
+                            jni_str!("traffic"),
+                            jni_sig!("()Ljava/lang/String;"),
+                            &[],
+                        )
                         .and_then(|value| value.l())
                         .map_err(|error| platform("VpnClient.traffic", error))?;
-                    waterkit_build::decode_string(env, &value).map_err(|error| platform("VpnClient.traffic", error))
+                    waterkit_build::decode_string(env, &value)
+                        .map_err(|error| platform("VpnClient.traffic", error))
                 })?;
                 let traffic: Traffic = serde_json::from_str(&json)
                     .map_err(|error| platform("the service's traffic does not decode", error))?;

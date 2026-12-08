@@ -66,13 +66,21 @@ async fn run<S: Shape>(
     let secret = match waterkit_secret::SecretManager::get(SECRET_SERVICE, &profile).await {
         Ok(secret) => Some(secret),
         Err(waterkit_secret::SecretError::NotFound) => None,
-        Err(error) => return fail(TunnelError::Platform(format!("reading the profile's secret failed: {error}"))),
+        Err(error) => {
+            return fail(TunnelError::Platform(format!(
+                "reading the profile's secret failed: {error}"
+            )));
+        }
     };
     let mut changes = Box::pin(waterkit_system::connectivity_changes());
     let path = match changes.next().await {
         Some(Ok(path)) => path,
         Some(Err(error)) => return fail(TunnelError::Platform(error.to_string())),
-        None => return fail(TunnelError::Platform("the network path monitor ended".to_owned())),
+        None => {
+            return fail(TunnelError::Platform(
+                "the network path monitor ended".to_owned(),
+            ));
+        }
     };
     let (path_tx, path) = watch::channel(path);
     let mut platform = AndroidPlatform::new(vm, service, profile, path, secret);
@@ -127,7 +135,10 @@ pub fn start<S: Shape>(
             return 0;
         }
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
             tracing::error!(%error, "starting the tunnel runtime failed");

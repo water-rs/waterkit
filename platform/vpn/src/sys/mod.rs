@@ -11,12 +11,12 @@ mod windows;
 
 #[cfg(target_os = "android")]
 pub(crate) use android::Protector;
+#[cfg(target_os = "android")]
+pub use android::client::Client;
 #[cfg(target_vendor = "apple")]
 pub use apple::Protector;
 #[cfg(target_vendor = "apple")]
 pub use apple::client::Client;
-#[cfg(target_os = "android")]
-pub use android::client::Client;
 #[cfg(target_os = "linux")]
 pub use linux::Protector;
 #[cfg(target_os = "linux")]

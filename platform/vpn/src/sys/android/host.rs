@@ -62,11 +62,13 @@ fn strings<'local>(
     values: &[String],
 ) -> jni::errors::Result<JObjectArray<'local>> {
     let class = env.find_class(jni_str!("java/lang/String"))?;
-    let length = i32::try_from(values.len()).map_err(|_| jni::errors::Error::WrongJValueType("int", "length"))?;
+    let length = i32::try_from(values.len())
+        .map_err(|_| jni::errors::Error::WrongJValueType("int", "length"))?;
     let array = env.new_object_array(length, class, JObject::null())?;
     for (index, value) in values.iter().enumerate() {
         let value = env.new_string(value)?;
-        let index = i32::try_from(index).map_err(|_| jni::errors::Error::WrongJValueType("int", "index"))?;
+        let index = i32::try_from(index)
+            .map_err(|_| jni::errors::Error::WrongJValueType("int", "index"))?;
         env.set_object_array_element(&array, index, value)?;
     }
     Ok(array)
@@ -102,12 +104,16 @@ impl AndroidPlatform {
 
     /// Calls the service's `establish`, returning the descriptor it detached.
     fn establish_descriptor(&self, settings: &TunnelSettings) -> Result<OwnedFd, TunnelError> {
-        let text = |networks: &[ipnet::IpNet]| networks.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let text = |networks: &[ipnet::IpNet]| {
+            networks.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
         let addresses = text(settings.addresses());
         let routes = text(settings.routes());
         let excluded = text(settings.excluded_routes());
         let dns = settings.dns_settings();
-        let servers: Vec<String> = dns.map_or_else(Vec::new, |dns| dns.servers().iter().map(ToString::to_string).collect());
+        let servers: Vec<String> = dns.map_or_else(Vec::new, |dns| {
+            dns.servers().iter().map(ToString::to_string).collect()
+        });
         let search: Vec<String> = dns.map_or_else(Vec::new, |dns| dns.search().to_vec());
         let (allowed, disallowed) = match settings.app_filter() {
             Some(AppFilter::Only(apps)) => (apps.clone(), Vec::new()),

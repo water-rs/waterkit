@@ -109,11 +109,13 @@ macro_rules! __export_entry {
                 config: JString<'c>,
                 _options: JString<'c>,
             ) -> i64 {
-                env.with_env(|env| -> $crate::__private::android::jni::errors::Result<i64> {
-                    Ok($crate::__private::android::start::<$crate::__private::$shape<$protocol>>(
-                        env, &this, &profile, &config,
-                    ))
-                })
+                env.with_env(
+                    |env| -> $crate::__private::android::jni::errors::Result<i64> {
+                        Ok($crate::__private::android::start::<
+                            $crate::__private::$shape<$protocol>,
+                        >(env, &this, &profile, &config))
+                    },
+                )
                 .resolve::<ThrowRuntimeExAndDefault>()
             }
 
@@ -147,11 +149,13 @@ macro_rules! __export_entry {
                 _this: JObject<'c>,
                 handle: i64,
             ) -> JString<'c> {
-                env.with_env(|env| -> $crate::__private::android::jni::errors::Result<JString<'c>> {
-                    // SAFETY: a live handle from `nativeStart`.
-                    let json = unsafe { $crate::__private::android::traffic(handle) };
-                    env.new_string(json)
-                })
+                env.with_env(
+                    |env| -> $crate::__private::android::jni::errors::Result<JString<'c>> {
+                        // SAFETY: a live handle from `nativeStart`.
+                        let json = unsafe { $crate::__private::android::traffic(handle) };
+                        env.new_string(json)
+                    },
+                )
                 .resolve::<ThrowRuntimeExAndDefault>()
             }
         };

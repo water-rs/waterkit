@@ -55,16 +55,7 @@ pub const fn capabilities() -> VpnCapabilities {
             block_outside_tunnel: false,
             on_demand: false,
         }
-    } else if cfg!(target_os = "windows") {
-        VpnCapabilities {
-            tunnel: true,
-            match_domains: true,
-            http_proxy: false,
-            per_app: true,
-            block_outside_tunnel: true,
-            on_demand: false,
-        }
-    } else if cfg!(target_os = "linux") {
+    } else if cfg!(any(target_os = "windows", target_os = "linux")) {
         VpnCapabilities {
             tunnel: true,
             match_domains: true,

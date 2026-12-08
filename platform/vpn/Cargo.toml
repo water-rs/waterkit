@@ -27,6 +27,9 @@ waterkit-system.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true
+rustix = { workspace = true, default-features = false, features = ["fs", "std"] }
+waterkit-build = { workspace = true, features = ["activity-result"] }
+waterkit-secret.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, features = ["Win32_Networking_WinSock"] }

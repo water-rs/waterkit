@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub struct Profile<C> {
     pub(crate) name: String,
     pub(crate) config: C,
-    pub(crate) secret: Option<Vec<u8>>,
+    pub(crate) secret: Option<String>,
     pub(crate) options: ProfileOptions,
 }
 
@@ -58,7 +58,7 @@ impl<C> Profile<C> {
     /// the config; the tunnel reads it through
     /// [`Network::secret`](crate::Network::secret).
     #[must_use]
-    pub fn secret(mut self, secret: impl Into<Vec<u8>>) -> Self {
+    pub fn secret(mut self, secret: impl Into<String>) -> Self {
         self.secret = Some(secret.into());
         self
     }

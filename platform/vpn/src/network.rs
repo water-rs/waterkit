@@ -17,14 +17,14 @@ use crate::sys::Protector;
 pub struct Network {
     protector: Protector,
     path: ConnectivityInfo,
-    secret: Option<Vec<u8>>,
+    secret: Option<String>,
 }
 
 impl Network {
     pub(crate) const fn new(
         protector: Protector,
         path: ConnectivityInfo,
-        secret: Option<Vec<u8>>,
+        secret: Option<String>,
     ) -> Self {
         Self {
             protector,
@@ -61,7 +61,7 @@ impl Network {
     /// The profile's [`secret`](crate::Profile::secret), read from the
     /// platform's secure storage.
     #[must_use]
-    pub fn secret(&self) -> Option<&[u8]> {
+    pub fn secret(&self) -> Option<&str> {
         self.secret.as_deref()
     }
 

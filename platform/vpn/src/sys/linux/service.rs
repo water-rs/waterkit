@@ -38,7 +38,7 @@ use crate::host::Shape;
 enum Command {
     Connect {
         config: serde_json::Value,
-        secret: Option<Vec<u8>>,
+        secret: Option<String>,
         options: ProfileOptions,
         outcome: oneshot::Sender<Answer>,
     },
@@ -197,7 +197,7 @@ async fn supervise<S: Shape>(
 
 async fn run_one<S: Shape>(
     config: S::Config,
-    secret: Option<Vec<u8>>,
+    secret: Option<String>,
     options: ProfileOptions,
     stop: mpsc::UnboundedReceiver<HostEvent>,
     report: Report,

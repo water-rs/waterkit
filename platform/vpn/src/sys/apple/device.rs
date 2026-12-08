@@ -25,6 +25,10 @@ pub struct FlowDevice {
 
 // SAFETY: `NEPacketTunnelFlow` is documented as callable from any thread;
 // the provider reads and writes it from the host's workers.
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "NEPacketTunnelFlow is documented as usable from any thread; see SAFETY"
+)]
 unsafe impl Send for FlowDevice {}
 // SAFETY: as above.
 unsafe impl Sync for FlowDevice {}
@@ -37,8 +41,8 @@ impl std::fmt::Debug for FlowDevice {
 
 /// Reads one batch into `sender`, then reads the next, until the receiving
 /// device is gone.
-fn read(flow: Retained<NEPacketTunnelFlow>, sender: async_channel::Sender<Vec<u8>>) {
-    let next = flow.clone();
+fn read(flow: &Retained<NEPacketTunnelFlow>, sender: async_channel::Sender<Vec<u8>>) {
+    let next = Retained::clone(flow);
     let handler = RcBlock::new(
         move |packets: NonNull<NSArray<NSData>>, _protocols: NonNull<NSArray<NSNumber>>| {
             // SAFETY: the flow passes a valid array for the call's duration.
@@ -48,7 +52,7 @@ fn read(flow: Retained<NEPacketTunnelFlow>, sender: async_channel::Sender<Vec<u8
                     return;
                 }
             }
-            read(next.clone(), sender.clone());
+            read(&next, sender.clone());
         },
     );
     // SAFETY: the flow copies the block and calls it once.
@@ -60,7 +64,7 @@ impl FlowDevice {
     /// the flow and the host.
     pub fn new(flow: Retained<NEPacketTunnelFlow>, queue: usize) -> Self {
         let (sender, packets) = async_channel::bounded(queue);
-        read(flow.clone(), sender);
+        read(&flow, sender);
         Self { flow, packets }
     }
 }
@@ -81,7 +85,12 @@ impl Device for FlowDevice {
         let family = match packet.first().map(|byte| byte >> 4) {
             Some(4) => AF_INET,
             Some(6) => AF_INET6,
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "not an IP packet")),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "not an IP packet",
+                ));
+            }
         };
         let packets = NSArray::from_retained_slice(&[NSData::with_bytes(packet)]);
         let protocols = NSArray::from_retained_slice(&[NSNumber::new_i32(family)]);

@@ -12,11 +12,14 @@ use objc2_network_extension::{
 use crate::TunnelSettings;
 
 fn strings(values: impl IntoIterator<Item = String>) -> Retained<NSArray<NSString>> {
-    let values: Vec<_> = values.into_iter().map(|value| NSString::from_str(&value)).collect();
+    let values: Vec<_> = values
+        .into_iter()
+        .map(|value| NSString::from_str(&value))
+        .collect();
     NSArray::from_retained_slice(&values)
 }
 
-fn ipv4_route(network: &ipnet::Ipv4Net) -> Retained<NEIPv4Route> {
+fn ipv4_route(network: ipnet::Ipv4Net) -> Retained<NEIPv4Route> {
     if network.prefix_len() == 0 {
         // SAFETY: a class method with no arguments.
         return unsafe { NEIPv4Route::defaultRoute() };
@@ -46,7 +49,7 @@ fn ipv6_route(network: &ipnet::Ipv6Net) -> Retained<NEIPv6Route> {
     }
 }
 
-fn split<'a>(networks: &'a [IpNet]) -> (Vec<&'a ipnet::Ipv4Net>, Vec<&'a ipnet::Ipv6Net>) {
+fn split(networks: &[IpNet]) -> (Vec<&ipnet::Ipv4Net>, Vec<&ipnet::Ipv6Net>) {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
     for network in networks {
@@ -72,7 +75,7 @@ pub fn network_settings(settings: &TunnelSettings) -> Retained<NEPacketTunnelNet
     let (excluded_v4, excluded_v6) = split(settings.excluded_routes());
     if !addresses_v4.is_empty() {
         let v4 = |items: &[&ipnet::Ipv4Net]| {
-            let routes: Vec<_> = items.iter().map(|network| ipv4_route(network)).collect();
+            let routes: Vec<_> = items.iter().map(|network| ipv4_route(**network)).collect();
             NSArray::from_retained_slice(&routes)
         };
         // SAFETY: matching arrays of dotted-quad addresses and masks.

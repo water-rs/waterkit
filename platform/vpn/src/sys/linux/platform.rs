@@ -50,7 +50,7 @@ pub struct LinuxPlatform {
     resolved: super::dns::Resolved,
     device: Option<(TunDevice, u32)>,
     path: tokio::sync::watch::Receiver<waterkit_system::ConnectivityInfo>,
-    secret: Option<Vec<u8>>,
+    secret: Option<String>,
     options: ProfileOptions,
     rules: bool,
     /// Whether the firewall table is installed.
@@ -67,7 +67,7 @@ fn platform_error(context: &str, error: impl std::fmt::Display) -> TunnelError {
 impl LinuxPlatform {
     pub(crate) async fn new(
         path: tokio::sync::watch::Receiver<waterkit_system::ConnectivityInfo>,
-        secret: Option<Vec<u8>>,
+        secret: Option<String>,
         options: ProfileOptions,
     ) -> Result<Self, TunnelError> {
         let (connection, netlink, _) =

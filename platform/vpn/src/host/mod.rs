@@ -386,8 +386,20 @@ pub trait Shape: Send + 'static {
 /// Runs a [`Tunnel`] in a host.
 pub struct AsTunnel<T>(std::marker::PhantomData<T>);
 
+impl<T> std::fmt::Debug for AsTunnel<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AsTunnel")
+    }
+}
+
 /// Runs a [`Datagram`] in a host.
 pub struct AsDatagram<D>(std::marker::PhantomData<D>);
+
+impl<D> std::fmt::Debug for AsDatagram<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AsDatagram")
+    }
+}
 
 impl<T: Tunnel> Shape for AsTunnel<T> {
     type Config = T::Config;

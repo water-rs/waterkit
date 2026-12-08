@@ -20,21 +20,25 @@ pub struct ApplePlatform {
     provider: Retained<NEPacketTunnelProvider>,
     device: Option<FlowDevice>,
     path: watch::Receiver<ConnectivityInfo>,
-    secret: Option<Vec<u8>>,
+    secret: Option<String>,
 }
 
 // SAFETY: Network Extension calls a provider's methods from any thread; the
 // host only applies settings and reads its packet flow through it.
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "NEPacketTunnelProvider is documented as usable from any thread; see SAFETY"
+)]
 unsafe impl Send for ApplePlatform {}
 // SAFETY: as above; shared access only reads the provider's packet flow
 // and applies settings, both callable from any thread.
 unsafe impl Sync for ApplePlatform {}
 
 impl ApplePlatform {
-    pub fn new(
+    pub const fn new(
         provider: Retained<NEPacketTunnelProvider>,
         path: watch::Receiver<ConnectivityInfo>,
-        secret: Option<Vec<u8>>,
+        secret: Option<String>,
     ) -> Self {
         Self {
             provider,
@@ -52,7 +56,8 @@ impl ApplePlatform {
         let done = std::sync::Mutex::new(Some(done));
         let handler = RcBlock::new(move |error: *mut NSError| {
             // SAFETY: the system passes null or a valid error.
-            let error = unsafe { error.as_ref() }.map(|error| error.localizedDescription().to_string());
+            let error =
+                unsafe { error.as_ref() }.map(|error| error.localizedDescription().to_string());
             if let Some(done) = done.lock().ok().and_then(|mut done| done.take()) {
                 let _ = done.send(error);
             }

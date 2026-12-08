@@ -21,7 +21,7 @@ pub enum Request {
     /// the tunnel connects or ends.
     Connect {
         config: serde_json::Value,
-        secret: Option<Vec<u8>>,
+        secret: Option<String>,
         options: ProfileOptions,
     },
     /// Stop the tunnel.

@@ -9311,6 +9311,7 @@ dependencies = [
  "tracing-subscriber",
  "tun-rs",
  "waterkit-core",
+ "waterkit-secret",
  "waterkit-system",
  "waterui-meta",
  "windows 0.62.2",

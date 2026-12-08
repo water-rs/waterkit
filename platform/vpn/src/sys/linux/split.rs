@@ -118,7 +118,6 @@ impl Splitter {
             .map_err(|error| split_error(&format!("finding {slice}"), error))?;
         let cgroup = SliceProxy::builder(bus)
             .path(path)
-            .map_err(|error| split_error(&format!("reading {slice}"), error))?
             .build()
             .await
             .map_err(|error| split_error(&format!("reading {slice}"), error))?
@@ -278,7 +277,7 @@ impl Mover {
     }
 
     /// Moves each new process of an app as the connector reports its exec.
-    async fn follow(self, mut connector: TokioSocket, mut apps: watch::Receiver<HashSet<PathBuf>>) {
+    async fn follow(self, connector: TokioSocket, mut apps: watch::Receiver<HashSet<PathBuf>>) {
         loop {
             tokio::select! {
                 changed = apps.changed() => {

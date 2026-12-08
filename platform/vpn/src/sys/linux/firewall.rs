@@ -57,7 +57,7 @@ pub struct Split {
 
 /// The table's contents.
 #[derive(Debug, Template)]
-#[template(path = "linux/firewall.nft")]
+#[template(path = "linux/firewall.nft", escape = "none")]
 pub struct Rules<'a> {
     /// The TUN device's name.
     pub device: &'a str,

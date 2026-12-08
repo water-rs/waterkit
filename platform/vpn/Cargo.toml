@@ -34,6 +34,7 @@ windows = { workspace = true, features = ["Win32_Networking_WinSock"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 nftables = { version = "0.6.3", default-features = false }
 rtnetlink = { version = "0.24.0", default-features = false, features = ["tokio_socket"] }
+tracing-subscriber = { workspace = true, default-features = false, features = ["fmt", "env-filter", "std"] }
 tun-rs = { version = "2.8.20", default-features = false, features = ["async_tokio"] }
 zbus = { workspace = true, default-features = false, features = ["tokio"] }
 

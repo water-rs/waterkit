@@ -166,6 +166,10 @@ fn stopped(report: &Report, reason: Disconnect) -> Disconnect {
     reason
 }
 
+fn io_failure(context: &str, error: &io::Error) -> TunnelError {
+    TunnelError::Io(format!("{context}: {error}"))
+}
+
 fn failed(error: TunnelError) -> Disconnect {
     tracing::error!(%error, "the tunnel could not connect");
     Disconnect::Failed(error)
@@ -233,13 +237,13 @@ impl<D: Datagram, V: Device> DatagramSession<D, V> {
         }
         for datagram in self.effects.transmit.iter() {
             if let Err(error) = self.socket.send(datagram).await {
-                return Applied::Failed(error.into());
+                return Applied::Failed(io_failure("sending to the peer", &error));
             }
         }
         if let Some(device) = &self.device {
             for packet in self.effects.deliver.iter() {
                 if let Err(error) = device.send(packet).await {
-                    return Applied::Failed(error.into());
+                    return Applied::Failed(io_failure("writing to the device", &error));
                 }
                 report.counters.received(packet.len());
             }
@@ -290,7 +294,12 @@ pub async fn run_datagram<D: Datagram, P: Platform>(
         };
         let socket = match connect_udp(&network, peer).await {
             Ok(socket) => socket,
-            Err(error) => return failed(error.into()),
+            Err(error) => {
+                return failed(io_failure(
+                    &format!("connecting to the peer {peer}"),
+                    &error,
+                ));
+            }
         };
         let mut session = DatagramSession::<D, P::Device> {
             machine,

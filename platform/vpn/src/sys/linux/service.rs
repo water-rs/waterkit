@@ -73,6 +73,17 @@ pub fn datagram_main<D: crate::Datagram>() -> i32 {
 }
 
 fn main<S: Shape>() -> i32 {
+    // The service is its process's entry point, so it owns the subscriber;
+    // systemd sends stderr to the journal, which stamps each line itself.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .without_time()
+        .with_ansi(false)
+        .with_writer(std::io::stderr)
+        .init();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

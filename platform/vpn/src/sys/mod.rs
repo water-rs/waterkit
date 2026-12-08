@@ -1,7 +1,7 @@
 //! Platform implementations.
 
 #[cfg(target_os = "android")]
-mod android;
+pub mod android;
 #[cfg(target_vendor = "apple")]
 pub mod apple;
 #[cfg(target_os = "linux")]
@@ -15,6 +15,8 @@ pub(crate) use android::Protector;
 pub use apple::Protector;
 #[cfg(target_vendor = "apple")]
 pub use apple::client::Client;
+#[cfg(target_os = "android")]
+pub use android::client::Client;
 #[cfg(target_os = "linux")]
 pub use linux::Protector;
 #[cfg(target_os = "linux")]

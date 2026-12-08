@@ -19,7 +19,7 @@ use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use serde::{Deserialize, Serialize};
 use waterkit_vpn::ipnet::IpNet;
-use waterkit_vpn::{Datagram, Io, Profile, Protocol, TunnelError, TunnelSettings, Vpn};
+use waterkit_vpn::{AppFilter, Datagram, Io, Profile, Protocol, TunnelError, TunnelSettings, Vpn};
 
 /// boringtun's own device calls `update_timers` every 250 ms
 /// (`device/mod.rs`, `register_timers`).
@@ -46,6 +46,9 @@ pub struct Config {
     pub dns: Vec<IpAddr>,
     /// Seconds between keepalives, when set.
     pub persistent_keepalive: Option<u16>,
+    /// The apps whose traffic the tunnel carries; every app when unset.
+    #[serde(default)]
+    pub apps: Option<AppFilter>,
 }
 
 /// A `WireGuard` session.
@@ -88,6 +91,9 @@ impl Datagram for WireGuard {
         }
         if !config.dns.is_empty() {
             settings = settings.dns(config.dns.clone());
+        }
+        if let Some(apps) = &config.apps {
+            settings = settings.apps(apps.clone());
         }
         io.establish(settings);
         let mut session = Self {

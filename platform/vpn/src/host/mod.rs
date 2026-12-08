@@ -144,7 +144,10 @@ pub async fn run_tunnel<T: Tunnel, P: Platform>(
             result = tunnel.drive() => lost(result),
             event = next_event(events) => match event {
                 HostEvent::Stop(reason) => Ended::Stopped(reason),
-                HostEvent::PathChanged => Ended::Lost,
+                HostEvent::PathChanged => {
+                    tracing::info!("the underlying network changed; reconnecting");
+                    Ended::Lost
+                }
             },
         };
         match ended {
@@ -342,7 +345,10 @@ pub async fn run_datagram<D: Datagram, P: Platform>(
                 }
                 event = next_event(events) => match event {
                     HostEvent::Stop(reason) => break Ended::Stopped(reason),
-                    HostEvent::PathChanged => break Ended::Lost,
+                    HostEvent::PathChanged => {
+                        tracing::info!("the underlying network changed; reconnecting");
+                        break Ended::Lost;
+                    }
                 },
             }
         };

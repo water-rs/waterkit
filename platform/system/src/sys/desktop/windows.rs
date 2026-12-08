@@ -27,10 +27,6 @@ use windows::Win32::System::Com::{
 /// typical machine's table in one call.
 const INITIAL_ADAPTER_TABLE_BYTES: u32 = 15 * 1024;
 
-#[expect(
-    clippy::unused_async,
-    reason = "the public signature is async on every desktop platform; Windows resolves synchronously"
-)]
 /// The network a Windows connection runs over: the internet adapter and the
 /// network it is connected to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -39,6 +35,10 @@ pub struct NetworkId {
     network: u128,
 }
 
+#[expect(
+    clippy::unused_async,
+    reason = "the public signature is async on every desktop platform; Windows resolves synchronously"
+)]
 pub async fn current() -> Result<(ConnectionType, Option<NetworkId>), SystemError> {
     if !connected_to_internet()? {
         return Ok((ConnectionType::None, None));

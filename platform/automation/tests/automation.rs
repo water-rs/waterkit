@@ -106,7 +106,7 @@ fn trials() -> Vec<Trial> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn trials() -> Vec<Trial> {
+const fn trials() -> Vec<Trial> {
     Vec::new()
 }
 

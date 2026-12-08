@@ -378,6 +378,20 @@ fn route_table(route: &rtnetlink::packet_route::route::RouteMessage) -> Option<u
         })
 }
 
+impl crate::service::ServicePlatform for LinuxPlatform {
+    async fn open(
+        path: tokio::sync::watch::Receiver<waterkit_system::ConnectivityInfo>,
+        secret: Option<String>,
+        options: ProfileOptions,
+    ) -> Result<Self, TunnelError> {
+        Self::new(path, secret, options).await
+    }
+
+    async fn teardown(&mut self) {
+        Self::teardown(self).await;
+    }
+}
+
 impl Platform for LinuxPlatform {
     type Device = TunDevice;
 

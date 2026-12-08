@@ -8,13 +8,20 @@
 //! asked and counts traffic.
 
 mod capabilities;
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows",
+    target_vendor = "apple"
+))]
 mod control;
 mod error;
 mod host;
 mod network;
 mod profile;
 mod protocol;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod service;
 mod settings;
 mod status;
 mod sys;

@@ -140,7 +140,8 @@ impl Splitter {
             unit: unit.to_owned(),
             slice,
         };
-        mover.sweep(&apps_rx.borrow().clone()).await;
+        let initial = apps_rx.borrow().clone();
+        mover.sweep(&initial).await;
         let watcher = tokio::spawn(mover.follow(connector, apps_rx));
         Ok(Self {
             split,

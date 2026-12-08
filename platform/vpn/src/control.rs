@@ -5,6 +5,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::profile::ProfileOptions;
+#[cfg(target_os = "linux")]
+use crate::VpnStatus;
 use crate::{Disconnect, Traffic};
 
 /// A request and the id its answer carries, on the Linux control socket.

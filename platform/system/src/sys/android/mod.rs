@@ -1,5 +1,5 @@
 use crate::{ConnectionType, ConnectivityInfo, SystemError, SystemLoad, ThermalState};
-use jni::objects::{Global, JObject, JValue, JValueOwned};
+use jni::objects::{Global, JLongArray, JObject, JValue, JValueOwned};
 use jni::signature::MethodSignature;
 use jni::strings::JNIStr;
 use jni::{Env, jni_sig, jni_str};
@@ -55,17 +55,29 @@ fn call_helper_object<'local>(
     Ok((!object.is_null()).then_some(object))
 }
 
+/// The network an Android connection runs over: the active `Network`'s
+/// handle.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetworkId {
+    handle: i64,
+}
+
 async fn connectivity() -> Result<ConnectivityInfo, SystemError> {
-    let transport = with_android_context(|env, context| {
+    let [transport, handle] = with_android_context(|env, context| {
+        let failed = |env: &Env<'_>, error| jni_error(env, "SystemHelper.getConnectivity", error);
         let value = call_helper(
             env,
             context,
             jni_str!("getConnectivity"),
-            &jni_sig!("(Landroid/content/Context;)I"),
+            &jni_sig!("(Landroid/content/Context;)[J"),
         )?;
-        value
-            .i()
-            .map_err(|error| jni_error(env, "SystemHelper.getConnectivity", error))
+        let array = value.l().map_err(|error| failed(env, error))?;
+        let array = JLongArray::cast_local(env, array).map_err(|error| failed(env, error))?;
+        let mut reading = [0_i64; 2];
+        array
+            .get_region(env, 0, &mut reading)
+            .map_err(|error| failed(env, error))?;
+        Ok::<_, SystemError>(reading)
     })?;
 
     let connection_type = match transport {
@@ -82,9 +94,11 @@ async fn connectivity() -> Result<ConnectivityInfo, SystemError> {
             )));
         }
     };
+    let connected = connection_type != ConnectionType::None;
     Ok(ConnectivityInfo::new(
         connection_type,
-        connection_type != ConnectionType::None,
+        connected,
+        connected.then_some(NetworkId { handle }),
     ))
 }
 

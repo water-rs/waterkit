@@ -71,7 +71,7 @@ kotlin-sources = ["src/sys/android/SystemHelper.kt", "src/sys/android/Connectivi
 [[package.metadata.waterui.android.keep]]
 class = "com.waterkit.system.SystemHelper"
 members = [
-    "public static int getConnectivity(android.content.Context)",
+    "public static long[] getConnectivity(android.content.Context)",
     "public static java.lang.Integer getThermalState(android.content.Context)",
     "public static com.waterkit.system.SystemHelper$MemoryLoad getMemoryLoad(android.content.Context)",
 ]

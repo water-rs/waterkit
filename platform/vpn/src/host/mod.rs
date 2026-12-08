@@ -368,3 +368,49 @@ async fn connect_udp(network: &Network, peer: SocketAddr) -> io::Result<tokio::n
     socket.connect(peer).await?;
     Ok(socket)
 }
+
+/// A protocol shape a host runs: [`Tunnel`] or [`Datagram`].
+pub trait Shape: Send + 'static {
+    /// The protocol's config.
+    type Config: serde::de::DeserializeOwned + Send + Sync + 'static;
+
+    /// Runs one tunnel on `platform` until it stops.
+    fn run<P: Platform>(
+        config: &Self::Config,
+        platform: &mut P,
+        events: &mut (impl Stream<Item = HostEvent> + Unpin + Send),
+        report: &Report,
+    ) -> impl Future<Output = Disconnect> + Send;
+}
+
+/// Runs a [`Tunnel`] in a host.
+pub struct AsTunnel<T>(std::marker::PhantomData<T>);
+
+/// Runs a [`Datagram`] in a host.
+pub struct AsDatagram<D>(std::marker::PhantomData<D>);
+
+impl<T: Tunnel> Shape for AsTunnel<T> {
+    type Config = T::Config;
+
+    async fn run<P: Platform>(
+        config: &T::Config,
+        platform: &mut P,
+        events: &mut (impl Stream<Item = HostEvent> + Unpin + Send),
+        report: &Report,
+    ) -> Disconnect {
+        run_tunnel::<T, P>(config, platform, events, report).await
+    }
+}
+
+impl<D: Datagram> Shape for AsDatagram<D> {
+    type Config = D::Config;
+
+    async fn run<P: Platform>(
+        config: &D::Config,
+        platform: &mut P,
+        events: &mut (impl Stream<Item = HostEvent> + Unpin + Send),
+        report: &Report,
+    ) -> Disconnect {
+        run_datagram::<D, P>(config, platform, events, report).await
+    }
+}

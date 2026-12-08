@@ -32,20 +32,7 @@ pub fn bundle_id() -> Result<&'static str, String> {
     })
 }
 
-/// A protocol shape the service runs: [`Tunnel`](crate::Tunnel) or
-/// [`Datagram`](crate::Datagram).
-pub trait Shape: Send + 'static {
-    /// The protocol's config.
-    type Config: serde::de::DeserializeOwned + Send + Sync + 'static;
-
-    /// Runs one tunnel until it stops.
-    fn run(
-        config: &Self::Config,
-        platform: &mut LinuxPlatform,
-        events: &mut (impl Stream<Item = HostEvent> + Unpin + Send),
-        report: &Report,
-    ) -> impl std::future::Future<Output = Disconnect> + Send;
-}
+use crate::host::Shape;
 
 /// What the supervisor is asked to do.
 enum Command {
@@ -63,14 +50,14 @@ enum Command {
 /// `export!`'s entry returns.
 #[must_use]
 pub fn tunnel_main<T: crate::Tunnel>() -> i32 {
-    main::<super::AsTunnel<T>>()
+    main::<crate::host::AsTunnel<T>>()
 }
 
 /// Runs the service for a [`Datagram`](crate::Datagram); the exit status
 /// `export!`'s entry returns.
 #[must_use]
 pub fn datagram_main<D: crate::Datagram>() -> i32 {
-    main::<super::AsDatagram<D>>()
+    main::<crate::host::AsDatagram<D>>()
 }
 
 fn main<S: Shape>() -> i32 {

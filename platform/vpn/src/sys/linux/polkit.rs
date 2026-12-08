@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use zbus::{OwnedVariant, Variant};
+use zbus::Variant;
 
 #[zbus::proxy(
     interface = "org.freedesktop.PolicyKit1.Authority",
@@ -19,7 +19,7 @@ trait Authority {
         details: HashMap<&str, &str>,
         flags: u32,
         cancellation_id: &str,
-    ) -> zbus::Result<(bool, bool, HashMap<String, OwnedVariant>)>;
+    ) -> zbus::Result<(bool, bool, HashMap<String, String>)>;
 }
 
 /// `AllowUserInteraction`: polkit may ask the user to authenticate.

@@ -54,6 +54,14 @@ pub struct WireGuard {
     next_tick: Instant,
 }
 
+impl std::fmt::Debug for WireGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireGuard")
+            .field("next_tick", &self.next_tick)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Protocol for WireGuard {
     type Config = Config;
 }
@@ -86,8 +94,9 @@ impl Datagram for WireGuard {
             buf: vec![0; BUFFER].into_boxed_slice(),
             next_tick: io.now() + TIMER_TICK,
         };
-        if let TunnResult::WriteToNetwork(initiation) =
-            session.tunn.format_handshake_initiation(&mut session.buf, false)
+        if let TunnResult::WriteToNetwork(initiation) = session
+            .tunn
+            .format_handshake_initiation(&mut session.buf, false)
         {
             io.transmit(initiation);
         }
@@ -133,7 +142,9 @@ impl Datagram for WireGuard {
         match self.tunn.update_timers(&mut self.buf) {
             TunnResult::WriteToNetwork(datagram) => io.transmit(datagram),
             TunnResult::Err(WireGuardError::ConnectionExpired) => {
-                io.fail(TunnelError::Protocol("the WireGuard session expired".to_owned()));
+                io.fail(TunnelError::Protocol(
+                    "the WireGuard session expired".to_owned(),
+                ));
             }
             TunnResult::Err(error) => tracing::warn!(?error, "a WireGuard timer failed"),
             _ => {}

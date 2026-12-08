@@ -38,7 +38,11 @@ tun-rs = { version = "2.8.20", default-features = false, features = ["async_toki
 zbus = { workspace = true, default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+boringtun = { version = "0.7.1", default-features = false }
+futures = { workspace = true, default-features = false, features = ["executor"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "test-util"] }
+tracing-subscriber.workspace = true
 
 # The Linux host: the systemd service `water package` installs. It runs as
 # root with only CAP_NET_ADMIN, because systemd-resolved refuses the D-Bus

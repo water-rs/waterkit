@@ -129,7 +129,7 @@ async fn network_manager_current(
         &String::try_from(primary_connection_type)
             .map_err(|error| failed(&format!("PrimaryConnectionType: {error}")))?,
     )?;
-    let primary_connection = zbus::zvariant::OwnedObjectPath::try_from(primary_connection)
+    let primary_connection = zbus::OwnedObjectPath::try_from(primary_connection)
         .map_err(|error| failed(&format!("PrimaryConnection: {error}")))?;
     // `NetworkManager` reports no primary connection as the path `/`.
     let network = (transport != ConnectionType::None && primary_connection.as_str() != "/")

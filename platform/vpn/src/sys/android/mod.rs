@@ -7,6 +7,7 @@ pub mod service;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 
 use jni::objects::{Global, JObject, JValue};
 use jni::{JavaVM, jni_sig, jni_str};
@@ -15,7 +16,7 @@ use socket2::Socket;
 /// Excludes a socket from the tunnel through `VpnService.protect(int)`.
 pub(crate) struct Protector {
     vm: JavaVM,
-    service: Global<JObject<'static>>,
+    service: Arc<Global<JObject<'static>>>,
 }
 
 impl std::fmt::Debug for Protector {
@@ -25,7 +26,7 @@ impl std::fmt::Debug for Protector {
 }
 
 impl Protector {
-    pub(crate) const fn new(vm: JavaVM, service: Global<JObject<'static>>) -> Self {
+    pub(crate) const fn new(vm: JavaVM, service: Arc<Global<JObject<'static>>>) -> Self {
         Self { vm, service }
     }
 

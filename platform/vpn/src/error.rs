@@ -60,3 +60,10 @@ pub enum VpnError {
     #[error("platform error: {0}")]
     Platform(String),
 }
+
+#[cfg(target_os = "android")]
+impl From<waterkit_build::AndroidError> for VpnError {
+    fn from(error: waterkit_build::AndroidError) -> Self {
+        Self::Platform(error.to_string())
+    }
+}

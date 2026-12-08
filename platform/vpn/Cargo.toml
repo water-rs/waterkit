@@ -27,6 +27,7 @@ waterkit-system.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true
+futures = { workspace = true, default-features = false, features = ["executor"] }
 rustix = { workspace = true, default-features = false, features = ["fs", "std"] }
 waterkit-build = { workspace = true, features = ["activity-result"] }
 waterkit-secret.workspace = true

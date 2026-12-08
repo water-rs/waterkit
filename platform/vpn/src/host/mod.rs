@@ -18,7 +18,9 @@ use crate::{
     Datagram, Disconnect, Network, Traffic, Tunnel, TunnelError, TunnelSettings, VpnStatus,
 };
 
-#[cfg(test)]
+// The Android `Protector` needs the running `VpnService`, which host tests
+// have no JVM to create.
+#[cfg(all(test, not(target_os = "android")))]
 mod tests;
 
 /// The largest IP packet: the IPv4 total-length and IPv6 payload-length

@@ -59,7 +59,7 @@ impl Drop for Client {
 impl Client {
     /// Binds to the service; its current status arrives once bound.
     pub fn connect(name: &str) -> Result<Self, VpnError> {
-        let (helper, mut signals) = with_android_context(|env, context| {
+        let (helper, signals) = with_android_context(|env, context| {
             let (channel, signals) = NativeChannel::<String>::new(env)
                 .map_err(|error| platform("creating the status channel", error))?;
             let class = CLIENT
@@ -83,7 +83,7 @@ impl Client {
         std::thread::Builder::new()
             .name("waterkit-vpn status".to_owned())
             .spawn(move || {
-                while let Some(signal) = signals.blocking_recv() {
+                for signal in futures::executor::block_on_stream(signals) {
                     let status = signal.map_err(|error| error.to_string()).and_then(|json| {
                         serde_json::from_str(&json).map_err(|error| error.to_string())
                     });
@@ -151,7 +151,7 @@ impl Client {
             return Ok(());
         };
         match pending.await {
-            Ok(Some(result)) if result.is_ok() => Ok(()),
+            Ok(result) if result.code() == waterkit_build::ResultCode::Ok => Ok(()),
             Ok(_) => Err(VpnError::Refused(
                 "the user did not allow the VPN".to_owned(),
             )),

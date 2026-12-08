@@ -149,8 +149,9 @@ jobs:
           # - the crates with no browser implementation, which do not build
           #   for wasm32: `waterkit-biometric` and `waterkit-passkey` take the
           #   multi-threaded tokio runtime, `waterkit-notification` takes
-          #   `uuid` without a browser random source, and `waterkit-system`
-          #   rejects the target;
+          #   `uuid` without a browser random source, `waterkit-system`
+          #   rejects the target, and `waterkit-vpn` needs sockets the browser
+          #   does not have;
           # - the test harnesses, each of which drives one native platform;
           # - the facade, whose `full` default pulls in the crates above. It is
           #   linted in the next step with every feature that builds.
@@ -163,6 +164,7 @@ jobs:
               --exclude waterkit-notification
               --exclude waterkit-passkey
               --exclude waterkit-system
+              --exclude waterkit-vpn
               --exclude waterkit-test
               --exclude waterkit-test-android
               --exclude waterkit-test-ios

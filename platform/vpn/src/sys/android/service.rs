@@ -48,7 +48,7 @@ fn publish(vm: &JavaVM, service: &Global<JObject<'static>>, status: &VpnStatus) 
 
 async fn run<S: Shape>(
     vm: JavaVM,
-    service: Global<JObject<'static>>,
+    service: Arc<Global<JObject<'static>>>,
     profile: String,
     config: String,
     stop: mpsc::UnboundedReceiver<HostEvent>,
@@ -108,8 +108,8 @@ async fn run<S: Shape>(
 }
 
 fn decode(env: &mut Env<'_>, value: &jni::objects::JString<'_>) -> Option<String> {
-    match env.get_string(value) {
-        Ok(text) => Some(text.into()),
+    match value.try_to_string(env) {
+        Ok(text) => Some(text),
         Err(error) => {
             tracing::error!(%error, "reading a string from the service failed");
             None
@@ -129,7 +129,7 @@ pub fn start<S: Shape>(
         return 0;
     };
     let (vm, service) = match (env.get_java_vm(), env.new_global_ref(service)) {
-        (Ok(vm), Ok(service)) => (vm, service),
+        (Ok(vm), Ok(service)) => (vm, Arc::new(service)),
         (Err(error), _) | (_, Err(error)) => {
             tracing::error!(%error, "retaining the service failed");
             return 0;
@@ -152,7 +152,7 @@ pub fn start<S: Shape>(
         status,
         counters: Arc::clone(&counters),
     };
-    let publisher = (vm.clone(), service.clone());
+    let publisher = (vm.clone(), Arc::clone(&service));
     runtime.spawn(async move {
         loop {
             let current = statuses.borrow_and_update().clone();

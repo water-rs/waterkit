@@ -4,8 +4,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::mem::ManuallyDrop;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::Arc;
 
 use jni::objects::{Global, JObject, JObjectArray, JValue};
@@ -67,9 +66,7 @@ fn strings<'local>(
     let array = env.new_object_array(length, class, JObject::null())?;
     for (index, value) in values.iter().enumerate() {
         let value = env.new_string(value)?;
-        let index = i32::try_from(index)
-            .map_err(|_| jni::errors::Error::WrongJValueType("int", "index"))?;
-        env.set_object_array_element(&array, index, value)?;
+        array.set_element(env, index, &value)?;
     }
     Ok(array)
 }
@@ -77,9 +74,8 @@ fn strings<'local>(
 /// The running service.
 pub struct AndroidPlatform {
     vm: JavaVM,
-    service: Global<JObject<'static>>,
+    service: Arc<Global<JObject<'static>>>,
     session: String,
-    device: Option<TunDevice>,
     path: watch::Receiver<ConnectivityInfo>,
     secret: Option<String>,
 }
@@ -87,7 +83,7 @@ pub struct AndroidPlatform {
 impl AndroidPlatform {
     pub const fn new(
         vm: JavaVM,
-        service: Global<JObject<'static>>,
+        service: Arc<Global<JObject<'static>>>,
         session: String,
         path: watch::Receiver<ConnectivityInfo>,
         secret: Option<String>,
@@ -96,7 +92,6 @@ impl AndroidPlatform {
             vm,
             service,
             session,
-            device: None,
             path,
             secret,
         }
@@ -165,37 +160,27 @@ impl AndroidPlatform {
 impl Platform for AndroidPlatform {
     type Device = TunDevice;
 
+    /// Establishes the interface again for every call: the host replaces
+    /// its device with the one returned, and the previous interface closes
+    /// when its last clone drops.
     async fn establish(&mut self, settings: &TunnelSettings) -> Result<TunDevice, TunnelError> {
         let descriptor = self.establish_descriptor(settings)?;
-        if let Some(device) = &self.device {
-            // In-flight reads and writes keep the descriptor number they
-            // hold; the new interface takes its place, and `descriptor`
-            // closes when it drops.
-            // SAFETY: the number stays owned by the device's file; the
-            // `ManuallyDrop` only names it for `dup2` and never closes it.
-            let mut current = ManuallyDrop::new(unsafe {
-                OwnedFd::from_raw_fd(device.file.get_ref().as_raw_fd())
-            });
-            rustix::io::dup2(&descriptor, &mut current)
-                .map_err(|error| platform_error("replacing the interface descriptor", error))?;
-            return Ok(device.clone());
-        }
         let flags = rustix::fs::fcntl_getfl(&descriptor)
             .map_err(|error| platform_error("reading the interface flags", error))?;
         rustix::fs::fcntl_setfl(&descriptor, flags | rustix::fs::OFlags::NONBLOCK)
             .map_err(|error| platform_error("making the interface non-blocking", error))?;
-        let file = AsyncFd::new(File::from(descriptor))
+        // SAFETY: the `File` owns the descriptor for as long as the
+        // `AsyncFd` holds it and is never replaced underneath it.
+        let file = unsafe { AsyncFd::register(File::from(descriptor)) }
             .map_err(|error| platform_error("registering the interface", error))?;
-        let device = TunDevice {
+        Ok(TunDevice {
             file: Arc::new(file),
-        };
-        self.device = Some(device.clone());
-        Ok(device)
+        })
     }
 
     fn network(&self) -> Network {
         Network::new(
-            Protector::new(self.vm.clone(), self.service.clone()),
+            Protector::new(self.vm.clone(), Arc::clone(&self.service)),
             self.path.borrow().clone(),
             self.secret.clone(),
         )

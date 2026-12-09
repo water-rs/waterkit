@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/water-rs/waterkit/compare/waterkit-v0.3.0...waterkit-v0.3.1) - 2026-12-09
+
+### Added
+
+- *(secret)* Keychain access groups on Apple platforms
+- *(system)* follow connectivity changes on every platform
+- *(hotkey)* add cross-platform system-wide global keyboard shortcuts ([#469](https://github.com/water-rs/waterkit/pull/469))
+
+### Fixed
+
+- *(deps)* update cookie, serde_json and url past their advisories ([#492](https://github.com/water-rs/waterkit/pull/492))
+- *(test)* pin CI simulator UDID and re-boot after transient shutdown
+- *(screen)* preflight Screen Recording TCC and surface grant diagnostics
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into chore/bump-zenwave-0.14
+- *(deps)* update zenwave to 0.14.0
+- *(ios)* follow a connectivity change on a device
+- bump nami to 0.14 and nami-core to 0.6
+- Merge remote-tracking branch 'origin/main' into refactor/remove-clipboard-rs
+- ban unmaintained block crate via cargo-deny
+- *(camera)* replace nokhwa with direct V4L2 and Media Foundation capture
+- *(clipboard)* replace clipboard-rs with native macOS and Windows backends
+- add Lavapipe Vulkan ICD and use sway-unwrapped on Linux
+- migrate Linux native and headless display dependencies from apt to Nix
+- skip feature-checks when no library Rust or manifest files change
+- Ignore unmaintained advisories on transitive deps with no patched release
+- replace the cargo-machete job with cargo::unused_dependencies
+
 ## [0.3.0](https://github.com/water-rs/waterkit/compare/waterkit-v0.2.0...waterkit-v0.3.0) - 2026-11-16
 
 ### Added

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/water-rs/waterkit/compare/waterkit-secret-v0.3.0...waterkit-secret-v0.3.1) - 2026-12-09
+
+### Added
+
+- *(secret)* Keychain access groups on Apple platforms
+
 ## [0.2.0](https://github.com/water-rs/waterkit/compare/waterkit-secret-v0.1.4...waterkit-secret-v0.2.0) - 2026-10-16
 
 ### Fixed

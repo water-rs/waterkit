@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/water-rs/waterkit/compare/waterkit-clipboard-v0.3.0...waterkit-clipboard-v0.3.1) - 2026-12-09
+
+### Fixed
+
+- *(clipboard)* serialize macOS NSPasteboard access via objc_sync
+- *(clipboard)* complete native Windows backend
+
+### Other
+
+- *(clipboard)* replace clipboard-rs with native macOS and Windows backends
+- declare exact R8 keep rules for all Kotlin helpers
+
 ## [0.3.0](https://github.com/water-rs/waterkit/compare/waterkit-clipboard-v0.2.0...waterkit-clipboard-v0.3.0) - 2026-11-16
 
 ### Other

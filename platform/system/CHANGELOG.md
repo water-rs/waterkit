@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/water-rs/waterkit/compare/waterkit-system-v0.3.0...waterkit-system-v0.3.1) - 2026-12-09
+
+### Added
+
+- *(system)* identify the network a connection runs over
+- *(system)* follow connectivity changes on every platform
+
+### Fixed
+
+- *(system)* keep the Windows lint expectation on its function
+- *(system)* use zbus 6's OwnedObjectPath
+- *(system)* depend on futures-timer only where load samples CPU time
+- *(system)* satisfy clippy on the Android, Linux and Windows watches
+- *(system)* build the connectivity watch on Android, Linux and Windows
+
+### Other
+
+- declare exact R8 keep rules for all Kotlin helpers
+
 ## [0.3.0](https://github.com/water-rs/waterkit/compare/waterkit-system-v0.2.0...waterkit-system-v0.3.0) - 2026-11-16
 
 ### Fixed

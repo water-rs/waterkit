@@ -248,8 +248,9 @@ impl LicenseServer for ZenwaveLicenseServer {
         })
         .await?;
         let status = response.status();
+        let max_bytes = u64::try_from(request.maximum_response_bytes.get()).unwrap_or(u64::MAX);
         let bytes = response
-            .into_bytes_with_limit(request.maximum_response_bytes.get())
+            .into_bytes_with_limit(max_bytes)
             .await
             .map_err(|error| Error::Streaming(format!("license response failed: {error}")))?;
         if !status.is_success() {

@@ -1,0 +1,188 @@
+//! The service as the host's platform: `VpnService.Builder` through the
+//! Kotlin service's `establish`, and the descriptor it returns as the
+//! device.
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::Arc;
+
+use jni::objects::{JObject, JObjectArray, JValue};
+use jni::{Env, JavaVM, jni_sig, jni_str};
+use tokio::io::unix::AsyncFd;
+use tokio::sync::watch;
+use waterkit_system::ConnectivityInfo;
+
+use super::{Protector, ServiceRef};
+use crate::host::{Device, Platform};
+use crate::{AppFilter, Network, TunnelError, TunnelSettings};
+
+/// The interface's descriptor, non-blocking, read and written one packet
+/// per call.
+#[derive(Clone)]
+pub struct TunDevice {
+    file: Arc<AsyncFd<File>>,
+}
+
+impl std::fmt::Debug for TunDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunDevice").finish_non_exhaustive()
+    }
+}
+
+impl Device for TunDevice {
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let mut ready = self.file.readable().await?;
+            match ready.try_io(|file| (&*file.get_ref()).read(buf)) {
+                Ok(result) => return result,
+                Err(_would_block) => {}
+            }
+        }
+    }
+
+    async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        loop {
+            let mut ready = self.file.writable().await?;
+            match ready.try_io(|file| (&*file.get_ref()).write(packet)) {
+                Ok(result) => return result.map(drop),
+                Err(_would_block) => {}
+            }
+        }
+    }
+}
+
+fn platform_error(context: &str, error: impl std::fmt::Display) -> TunnelError {
+    TunnelError::Platform(format!("{context}: {error}"))
+}
+
+fn strings<'local>(
+    env: &mut Env<'local>,
+    values: &[String],
+) -> jni::errors::Result<JObjectArray<'local>> {
+    let class = env.find_class(jni_str!("java/lang/String"))?;
+    let length = i32::try_from(values.len())
+        .map_err(|_| jni::errors::Error::WrongJValueType("int", "length"))?;
+    let array = env.new_object_array(length, class, JObject::null())?;
+    for (index, value) in values.iter().enumerate() {
+        let value = env.new_string(value)?;
+        array.set_element(env, index, &value)?;
+    }
+    Ok(array)
+}
+
+/// The running service.
+pub struct AndroidPlatform {
+    vm: JavaVM,
+    service: ServiceRef,
+    session: String,
+    path: watch::Receiver<ConnectivityInfo>,
+    secret: Option<String>,
+}
+
+impl AndroidPlatform {
+    pub const fn new(
+        vm: JavaVM,
+        service: ServiceRef,
+        session: String,
+        path: watch::Receiver<ConnectivityInfo>,
+        secret: Option<String>,
+    ) -> Self {
+        Self {
+            vm,
+            service,
+            session,
+            path,
+            secret,
+        }
+    }
+
+    /// Calls the service's `establish`, returning the descriptor it detached.
+    fn establish_descriptor(&self, settings: &TunnelSettings) -> Result<OwnedFd, TunnelError> {
+        let text = |networks: &[ipnet::IpNet]| {
+            networks.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        let addresses = text(settings.addresses());
+        let routes = text(settings.routes());
+        let excluded = text(settings.excluded_routes());
+        let dns = settings.dns_settings();
+        let servers: Vec<String> = dns.map_or_else(Vec::new, |dns| {
+            dns.servers().iter().map(ToString::to_string).collect()
+        });
+        let search: Vec<String> = dns.map_or_else(Vec::new, |dns| dns.search().to_vec());
+        let (allowed, disallowed) = match settings.app_filter() {
+            Some(AppFilter::Only(apps)) => (apps.clone(), Vec::new()),
+            Some(AppFilter::Except(apps)) => (Vec::new(), apps.clone()),
+            None => (Vec::new(), Vec::new()),
+        };
+        let proxy = settings.http_proxy_settings();
+        let descriptor = self
+            .vm
+            .attach_current_thread(|env| -> jni::errors::Result<i32> {
+                let session = env.new_string(&self.session)?;
+                let addresses = strings(env, &addresses)?;
+                let routes = strings(env, &routes)?;
+                let excluded = strings(env, &excluded)?;
+                let servers = strings(env, &servers)?;
+                let search = strings(env, &search)?;
+                let allowed = strings(env, &allowed)?;
+                let disallowed = strings(env, &disallowed)?;
+                let proxy_host = match proxy {
+                    Some(proxy) => JObject::from(env.new_string(&proxy.host)?),
+                    None => JObject::null(),
+                };
+                env.call_method(
+                    &*self.service,
+                    jni_str!("establish"),
+                    jni_sig!("(Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;ILjava/lang/String;I[Ljava/lang/String;[Ljava/lang/String;)I"),
+                    &[
+                        JValue::Object(&session),
+                        JValue::Object(&addresses),
+                        JValue::Object(&routes),
+                        JValue::Object(&excluded),
+                        JValue::Object(&servers),
+                        JValue::Object(&search),
+                        JValue::Int(settings.mtu_value().map_or(0, i32::from)),
+                        JValue::Object(&proxy_host),
+                        JValue::Int(proxy.map_or(0, |proxy| i32::from(proxy.port))),
+                        JValue::Object(&allowed),
+                        JValue::Object(&disallowed),
+                    ],
+                )?
+                .i()
+            })
+            .map_err(|error| platform_error("VpnService.Builder.establish failed", error))?;
+        // SAFETY: `detachFd` hands the descriptor's ownership to the caller.
+        Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+    }
+}
+
+impl Platform for AndroidPlatform {
+    type Device = TunDevice;
+
+    /// Establishes the interface again for every call: the host replaces
+    /// its device with the one returned, and the previous interface closes
+    /// when its last clone drops.
+    async fn establish(&mut self, settings: &TunnelSettings) -> Result<TunDevice, TunnelError> {
+        let descriptor = self.establish_descriptor(settings)?;
+        let flags = rustix::fs::fcntl_getfl(&descriptor)
+            .map_err(|error| platform_error("reading the interface flags", error))?;
+        rustix::fs::fcntl_setfl(&descriptor, flags | rustix::fs::OFlags::NONBLOCK)
+            .map_err(|error| platform_error("making the interface non-blocking", error))?;
+        // SAFETY: the `File` owns the descriptor for as long as the
+        // `AsyncFd` holds it and is never replaced underneath it.
+        let file = unsafe { AsyncFd::register(File::from(descriptor)) }
+            .map_err(|error| platform_error("registering the interface", error))?;
+        Ok(TunDevice {
+            file: Arc::new(file),
+        })
+    }
+
+    fn network(&self) -> Network {
+        Network::new(
+            Protector::new(self.vm.clone(), self.service.clone()),
+            self.path.borrow().clone(),
+            self.secret.clone(),
+        )
+    }
+}

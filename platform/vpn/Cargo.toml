@@ -1,0 +1,123 @@
+[package]
+name = "waterkit-vpn"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+description = "Cross-platform VPN tunnels: the platform host for app-supplied protocols"
+keywords = ["vpn", "tunnel", "wireguard", "network-extension", "vpnservice"]
+categories = ["network-programming", "os"]
+
+[lints]
+workspace = true
+
+[dependencies]
+futures = { workspace = true, default-features = false, features = ["std"] }
+ipnet = { version = "2.12", default-features = false, features = ["std", "serde"] }
+serde.workspace = true
+serde_json = { workspace = true, default-features = false, features = ["std"] }
+socket2 = { version = "0.6", default-features = false, features = ["all"] }
+thiserror.workspace = true
+tokio = { workspace = true, default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tracing.workspace = true
+waterkit-core = { workspace = true, features = ["serde"] }
+waterkit-system.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+futures = { workspace = true, default-features = false, features = ["executor"] }
+rustix = { workspace = true, default-features = false, features = ["fs", "std"] }
+waterkit-build = { workspace = true, features = ["activity-result"] }
+waterkit-secret.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
+aya = { version = "0.16.0", default-features = false }
+rtnetlink = { version = "0.24.0", default-features = false, features = ["tokio_socket"] }
+tokio = { workspace = true, default-features = false, features = ["process", "io-util"] }
+tracing-subscriber = { workspace = true, default-features = false, features = ["fmt", "env-filter", "std"] }
+tun-rs = { version = "2.8.20", default-features = false, features = ["async_tokio"] }
+zbus = { workspace = true, default-features = false, features = ["tokio"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+async-channel = { version = "2.5.0", default-features = false, features = ["std"] }
+block2 = { workspace = true, default-features = false, features = ["std"] }
+dispatch2 = { workspace = true, default-features = false, features = ["std"] }
+objc2 = { workspace = true, default-features = false, features = ["std"] }
+objc2-foundation = { workspace = true, default-features = false, features = ["std"] }
+objc2-network-extension = { version = "0.3.2", default-features = false, features = ["std", "block2"] }
+waterkit-secret.workspace = true
+waterui-meta = { git = "https://github.com/water-rs/waterui", branch = "main", version = "0.5.1" }
+
+[dev-dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+boringtun = { version = "0.7.1", default-features = false }
+futures = { workspace = true, default-features = false, features = ["executor"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "test-util"] }
+tracing-subscriber.workspace = true
+
+# The Linux host: the systemd service `water package` installs. It runs as
+# root, because systemd-resolved refuses the D-Bus connection of a
+# DynamicUser service, with CAP_NET_ADMIN for the device, routes, firewall
+# and cgroup attachment, and CAP_BPF and CAP_PERFMON for the per-app BPF
+# program, which reads the current task (`bpf_get_current_task`).
+[[package.metadata.waterui.service]]
+name = "vpn"
+entry = "waterkit_vpn_service_main"
+description = "VPN tunnel"
+linux.capabilities = ["CAP_NET_ADMIN", "CAP_BPF", "CAP_PERFMON"]
+linux.user = "root"
+linux.polkit-message = "Authentication is required to control the VPN"
+
+# Android helper classes the packager compiles into the application's
+# classpath, and the manifest entries the tunnel host needs.
+[package.metadata.waterui.android]
+kotlin-sources = ["src/sys/android/WaterkitVpnService.kt", "src/sys/android/VpnClient.kt"]
+
+[[package.metadata.waterui.android.keep]]
+class = "waterkit.vpn.WaterkitVpnService"
+members = [
+    "public void publish(java.lang.String)",
+    "public int establish(java.lang.String, java.lang.String[], java.lang.String[], java.lang.String[], java.lang.String[], java.lang.String[], int, java.lang.String, int, java.lang.String[], java.lang.String[])",
+    "private native long nativeStart(java.lang.String, java.lang.String, java.lang.String)",
+    "private native void nativeStop(long)",
+    "private native void nativeRevoke(long)",
+    "private native java.lang.String nativeTraffic(long)",
+]
+
+[[package.metadata.waterui.android.keep]]
+class = "waterkit.vpn.VpnClient"
+members = [
+    "public <init>(android.content.Context, waterkit.build.NativeChannel)",
+    "public android.content.Intent prepare()",
+    "public void start(java.lang.String, java.lang.String, java.lang.String, java.lang.String, java.lang.String)",
+    "public void stop()",
+    "public java.lang.String traffic()",
+    "public void close()",
+]
+
+[[package.metadata.waterui.android.service]]
+name = "waterkit.vpn.WaterkitVpnService"
+exported = false
+permission = "android.permission.BIND_VPN_SERVICE"
+# VPN apps are among those Android allows the systemExempted type:
+# https://developer.android.com/develop/background-work/services/fgs/service-types#system-exempted
+foreground-service-type = ["systemExempted"]
+
+[[package.metadata.waterui.android.service.intent-filter]]
+actions = ["android.net.VpnService"]
+
+[[package.metadata.waterui.android.service.meta-data]]
+name = "android.net.VpnService.SUPPORTS_ALWAYS_ON"
+value = true
+
+[[package.metadata.waterui.android.uses-permission]]
+name = "android.permission.FOREGROUND_SERVICE"
+
+[[package.metadata.waterui.android.uses-permission]]
+name = "android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED"

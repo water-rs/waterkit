@@ -181,6 +181,7 @@ waterkit-codec = { path = "multimedia/codec", version = "0.3.0", default-feature
 shaderloom = { version = "0.2.1", default-features = false }
 waterkit-screen = { path = "platform/screen", version = "0.3.0" }
 waterkit-system = { path = "platform/system", version = "0.3.0" }
+waterkit-vpn = { path = "platform/vpn", version = "0.3.0" }
 waterkit-video = { path = "multimedia/video", version = "0.3.0" }
 waterkit-video-core = { path = "multimedia/video/core", version = "0.3.0" }
 waterkit-video-container = { path = "multimedia/video/container", version = "0.3.0" }

@@ -591,13 +591,23 @@ impl VirtualDisplay {
                 max_height: max_h.get(),
             });
         }
+        let size_changed = self.mode.width != mode.width || self.mode.height != mode.height;
+        if self.mode == mode && bounds_match(self.display.id, mode.width, mode.height) {
+            return Ok(());
+        }
         let classes = Classes::get()?;
         let object = self
             .display
             .object
             .as_ref()
             .ok_or(Error::Refused("virtual display has been released"))?;
+        let mut changes = Reconfigurations::watch()?;
         autoreleasepool(|_| classes.apply_settings(object, &mode))?;
+        changes.wait(self.display.timeout, |changes| {
+            let settled = bounds_match(self.display.id, mode.width, mode.height)
+                && (size_changed || changes.completed(self.display.id));
+            Ok(settled)
+        })?;
         self.mode = mode;
         Ok(())
     }
@@ -776,6 +786,12 @@ fn bring_up(
     Err(Error::NotReady(state))
 }
 
+fn bounds_match(id: CGDirectDisplayID, width: NonZeroU32, height: NonZeroU32) -> bool {
+    let bounds = CGDisplayBounds(id);
+    (bounds.size.width - f64::from(width.get())).abs() < 0.5
+        && (bounds.size.height - f64::from(height.get())).abs() < 0.5
+}
+
 /// Makes `main` the main display, unless it is, by moving it to the origin
 /// of the global display space, where the main display sits.
 fn keep_main(
@@ -907,16 +923,7 @@ impl Classes {
                 mode.refresh_rate,
                 mode.dynamic_range,
             )?;
-            let modes = if mode.scale == BackingScale::X2 && mode.dynamic_range != DynamicRange::Sdr
-            {
-                // On macOS 27 HiDPI HDR modes require both the native pixel mode
-                // and point-sized HiDPI mode in the advertised list.
-                let (px_w, px_h) = mode.pixels()?;
-                let native = self.make_mode(px_w, px_h, mode.refresh_rate, mode.dynamic_range)?;
-                NSArray::from_retained_slice(&[native, primary])
-            } else {
-                NSArray::from_retained_slice(&[primary])
-            };
+            let modes = NSArray::from_retained_slice(&[primary]);
             let _: () = msg_send![&settings, setModes: &*modes];
             let applied: bool = msg_send![display, applySettings: &*settings];
             if !applied {
@@ -1078,12 +1085,13 @@ fn configure(
     }
 }
 
-/// The displays `CoreGraphics` reports added while registered, delivered on
-/// the main run loop.
+/// The display reconfiguration events `CoreGraphics` reports while registered,
+/// delivered on the main run loop.
 struct Reconfigurations {
-    sender: Box<mpsc::Sender<CGDirectDisplayID>>,
-    receiver: mpsc::Receiver<CGDirectDisplayID>,
+    sender: Box<mpsc::Sender<(CGDirectDisplayID, CGDisplayChangeSummaryFlags)>>,
+    receiver: mpsc::Receiver<(CGDirectDisplayID, CGDisplayChangeSummaryFlags)>,
     added: Vec<CGDirectDisplayID>,
+    completed: Vec<CGDirectDisplayID>,
 }
 
 unsafe extern "C-unwind" fn on_reconfiguration(
@@ -1091,14 +1099,12 @@ unsafe extern "C-unwind" fn on_reconfiguration(
     flags: CGDisplayChangeSummaryFlags,
     sender: *mut c_void,
 ) {
-    if flags.contains(CGDisplayChangeSummaryFlags::AddFlag) {
-        // SAFETY: `sender` is the boxed sender `Reconfigurations` registered,
-        // which outlives its registration.
-        let sender = unsafe { &*sender.cast::<mpsc::Sender<CGDirectDisplayID>>() };
-        sender
-            .send(display)
-            .expect("the receiver outlives the callback's registration");
-    }
+    // SAFETY: `sender` is the boxed sender `Reconfigurations` registered,
+    // which outlives its registration.
+    let sender = unsafe {
+        &*sender.cast::<mpsc::Sender<(CGDirectDisplayID, CGDisplayChangeSummaryFlags)>>()
+    };
+    let _ = sender.send((display, flags));
     // Every callback ends the current wait so it re-checks the display.
     CFRunLoop::main()
         .expect("the process has a main run loop")
@@ -1121,13 +1127,31 @@ impl Reconfigurations {
             sender,
             receiver,
             added: Vec::new(),
+            completed: Vec::new(),
         })
+    }
+
+    fn drain_events(&mut self) {
+        for (id, flags) in self.receiver.try_iter() {
+            if flags.contains(CGDisplayChangeSummaryFlags::AddFlag) {
+                self.added.push(id);
+            }
+            if !flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag) {
+                self.completed.push(id);
+            }
+        }
     }
 
     /// Whether a callback reported `id` added.
     fn added(&mut self, id: CGDirectDisplayID) -> bool {
-        self.added.extend(self.receiver.try_iter());
+        self.drain_events();
         self.added.contains(&id)
+    }
+
+    /// Whether a post-begin reconfiguration callback completed for `id`.
+    fn completed(&mut self, id: CGDirectDisplayID) -> bool {
+        self.drain_events();
+        self.completed.contains(&id)
     }
 
     /// Spins the main run loop until `done` holds or `timeout` passes; the

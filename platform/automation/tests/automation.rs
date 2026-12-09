@@ -176,9 +176,9 @@ mod mac {
     use serde::de::DeserializeOwned;
     use serde::{Deserialize, Serialize};
     use waterkit_automation::{
-        Code, DisplayHost, DynamicRange, Element, ElementRef, Elements, Error, Input, KeyDown,
-        KeyUp, LaunchConfig, LaunchedApplication, ListedWindow, MouseButton, MouseDown, MouseUp,
-        Point, Rect, Text, VirtualDisplay, VirtualDisplayConfig,
+        BackingScale, Code, DisplayHost, DynamicRange, Element, ElementRef, Elements, Error, Input,
+        KeyDown, KeyUp, LaunchConfig, LaunchedApplication, ListedWindow, MouseButton, MouseDown,
+        MouseUp, Point, Rect, Text, VirtualDisplay, VirtualDisplayConfig, VirtualDisplayMode,
     };
 
     /// Set to a display id, this binary opens the target window on that
@@ -963,51 +963,84 @@ mod mac {
     pub fn an_hdr_virtual_display_comes_online_with_hidpi_mode() {
         let mtm = MainThreadMarker::new().expect("libtest-mimic runs one thread on main");
         log_macos_version();
+        // Use a 6K max_pixels ceiling so macOS also synthesizes 2x-larger native
+        // HiDPI modes, verifying VirtualDisplay::new and apply_mode both land on
+        // the exact requested point/pixel geometry while keeping HDR active.
         let config = VirtualDisplayConfig::new(
             "waterkit automation hdr test",
-            NonZeroU32::new(1280).expect("non-zero"),
             NonZeroU32::new(800).expect("non-zero"),
+            NonZeroU32::new(580).expect("non-zero"),
             std::process::id(),
         )
         .dynamic_range(DynamicRange::Hdr)
         .max_pixels(
-            NonZeroU32::new(2560).expect("non-zero"),
-            NonZeroU32::new(2560).expect("non-zero"),
+            NonZeroU32::new(6144).expect("non-zero"),
+            NonZeroU32::new(6144).expect("non-zero"),
         );
-        let display = VirtualDisplay::new(&config, &mut DisplayHost::new(mtm))
+        let mut display = VirtualDisplay::new(&config, &mut DisplayHost::new(mtm))
             .expect("the HDR virtual display comes up");
-        let bounds = CGDisplayBounds(display.id());
-        assert_eq!(
-            (bounds.size.width, bounds.size.height),
-            (1280.0, 800.0),
-            "the HDR display must be 1280x800 points"
-        );
-        let display_id = display.id();
-        let screen = NSScreen::screens(mtm)
-            .into_iter()
-            .find(|screen| {
-                let desc = screen.deviceDescription();
-                desc.objectForKey(ns_string!("NSScreenNumber"))
-                    .and_then(|obj| obj.downcast::<NSNumber>().ok())
-                    .is_some_and(|num| num.unsignedIntValue() == display_id)
-            })
-            .expect("NSScreen exists for the HDR virtual display");
-        let scale = screen.backingScaleFactor();
-        let headroom = screen.maximumPotentialExtendedDynamicRangeColorComponentValue();
-        tracing::info!(
-            id = display_id,
-            scale,
-            headroom,
-            "HDR virtual display online"
-        );
-        assert!(
-            (scale - 2.0).abs() < f64::EPSILON,
-            "expected 2x HiDPI backingScaleFactor, got {scale}"
-        );
-        assert!(
-            headroom > 1.0,
-            "expected HDR virtual display EDR headroom > 1.0, got {headroom}"
-        );
+
+        let assert_hdr_hidpi = |id: u32, expected_w: f64, expected_h: f64| {
+            let bounds = CGDisplayBounds(id);
+            assert_eq!(
+                (bounds.size.width, bounds.size.height),
+                (expected_w, expected_h),
+                "the HDR display must be {expected_w}x{expected_h} points"
+            );
+            let screen = NSScreen::screens(mtm)
+                .into_iter()
+                .find(|screen| {
+                    let desc = screen.deviceDescription();
+                    desc.objectForKey(ns_string!("NSScreenNumber"))
+                        .and_then(|obj| obj.downcast::<NSNumber>().ok())
+                        .is_some_and(|num| num.unsignedIntValue() == id)
+                })
+                .expect("NSScreen exists for the HDR virtual display");
+            let scale = screen.backingScaleFactor();
+            let headroom = screen.maximumPotentialExtendedDynamicRangeColorComponentValue();
+            tracing::info!(
+                id,
+                expected_w,
+                expected_h,
+                scale,
+                headroom,
+                "HDR virtual display mode verified"
+            );
+            assert!(
+                (scale - 2.0).abs() < f64::EPSILON,
+                "expected 2x HiDPI backingScaleFactor, got {scale}"
+            );
+            assert!(
+                headroom > 1.0,
+                "expected HDR virtual display EDR headroom > 1.0, got {headroom}"
+            );
+        };
+
+        assert_hdr_hidpi(display.id(), 800.0, 580.0);
+
+        // Resize in place (e.g. entering fullscreen) and shrink back.
+        let fullscreen = VirtualDisplayMode::new(
+            NonZeroU32::new(1512).expect("non-zero"),
+            NonZeroU32::new(982).expect("non-zero"),
+        )
+        .scale(BackingScale::X2)
+        .dynamic_range(DynamicRange::Hdr);
+        display
+            .apply_mode(fullscreen)
+            .expect("apply_mode switches to 1512x982@2x HDR");
+        assert_hdr_hidpi(display.id(), 1512.0, 982.0);
+
+        let windowed = VirtualDisplayMode::new(
+            NonZeroU32::new(800).expect("non-zero"),
+            NonZeroU32::new(580).expect("non-zero"),
+        )
+        .scale(BackingScale::X2)
+        .dynamic_range(DynamicRange::Hdr);
+        display
+            .apply_mode(windowed)
+            .expect("apply_mode switches back to 800x580@2x HDR");
+        assert_hdr_hidpi(display.id(), 800.0, 580.0);
+
         drop(display);
     }
 

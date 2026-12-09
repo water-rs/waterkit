@@ -356,7 +356,7 @@ icu_locale = "2.4"
 # the file system or a bundle encoded them.
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 url = "2.5"
-zenwave = { version = "0.12.0", default-features = false, features = ["hyper-backend"] }
+zenwave = { version = "0.14.0", default-features = false, features = ["hyper-backend"] }
 
 # System/OS
 sysinfo = "0.40"

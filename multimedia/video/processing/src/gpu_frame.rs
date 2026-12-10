@@ -175,6 +175,7 @@ impl GpuTexturePool {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         GpuTextureFrame::pooled(TextureStorage::new(texture), self.recycler.clone())
     }

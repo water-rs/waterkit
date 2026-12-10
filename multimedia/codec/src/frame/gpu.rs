@@ -220,6 +220,7 @@ impl GpuFrame {
                 format,
                 usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let y_texture = texture("GpuFrame Y", width, height, y_format);
@@ -424,6 +425,7 @@ impl LinearRgbaConverter {
                 | TextureUsages::TEXTURE_BINDING
                 | TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let y_view = frame

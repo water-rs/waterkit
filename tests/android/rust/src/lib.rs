@@ -1939,11 +1939,10 @@ fn save_png(
             timeout: Some(std::time::Duration::from_secs(10)),
         })
         .map_err(|error| error.to_string())?;
-    let mapped = buffer
+    let pixels: Vec<u8> = buffer
         .slice(..)
         .get_mapped_range()
-        .map_err(|error| error.to_string())?;
-    let pixels: Vec<u8> = mapped
+        .map_err(|error| error.to_string())?
         .chunks(padded as usize)
         .flat_map(|line| &line[..row as usize])
         .copied()

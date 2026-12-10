@@ -402,3 +402,15 @@ cargo.unused_dependencies = "warn"
 # to quick-xml 0.41, but has not released that change yet.
 [patch.crates-io]
 xcb = { git = "https://github.com/rust-x-bindings/rust-xcb", rev = "ae3b2cd080e78173223038ccbebdc644eaf4a9ad" }
+# wgpu-hal 31.0.1 aborts on iOS Simulator (`MTLSimDevice` rejects ICB probe);
+# carries the backport of gfx-rs/wgpu#11209 (gfx-rs/wgpu#11365). The sibling
+# crates from the same workspace are patched alongside it so `wgpu-types`,
+# `naga`, and `wgpu-core` unify to a single copy. Drop once 31.0.2 ships.
+wgpu = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
+wgpu-core = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
+wgpu-hal = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
+wgpu-types = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
+wgpu-naga-bridge = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
+wgpu-sync = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
+naga = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
+naga-types = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }

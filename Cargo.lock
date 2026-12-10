@@ -1559,7 +1559,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1880,7 +1880,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2375,7 +2375,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -2619,7 +2619,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -3727,8 +3727,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "naga"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17ba9a16a6cd50901d4f029de1ad351bd014bcc23d883c66f1911b0f27b7f508"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -3753,8 +3752,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2428c828d90a9e4a88a0ad1a1e963136a5ae7e852c3bd9c120d6e0cdafa80cc3"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
 dependencies = [
  "bytemuck",
  "hashbrown 0.17.1",
@@ -3939,7 +3937,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4977,7 +4975,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5819,7 +5817,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5875,7 +5873,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6816,7 +6814,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8880,8 +8878,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 [[package]]
 name = "wgpu"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "317ad7329421c30fe5a69a906f730dc07af8a20df6341d9289fcff9af7a9b4cf"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -8910,8 +8907,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6db6d9be1e22e62742c9471baaa551f6a24accc60ae49deb1c57e43555072827"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -8945,8 +8941,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7e39e024e1959e515a4f8d25a9b5210e0dc241d9fba1db8d1dd627dfa3f5b58"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
 dependencies = [
  "wgpu-hal",
 ]
@@ -8954,8 +8949,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-emscripten"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbc2a9ba7de68873a70ed524f73df471bd8feab47c60993cd265a397972f8dee"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
 dependencies = [
  "wgpu-hal",
 ]
@@ -8963,8 +8957,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-linux-android-bsd"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6678f1b473c26671bcf09fe0e751e56e99a474292e5db391d4fbd459840c520b"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
 dependencies = [
  "wgpu-hal",
 ]
@@ -8972,8 +8965,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e74fbf1552b6da5fde02f849a941b88f3758e739f1a4d28eef9a5bce03b7a0c9"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
 dependencies = [
  "wgpu-hal",
 ]
@@ -9000,8 +8992,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97ba5a341557bbb85a670e1f710ea500d069013d4add5b23eea7548a3755e2db"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -9054,8 +9045,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4f06350741a4f03d1e075819766f5424b5fd5dafa7b3d150db2d1bda3901229"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -9064,8 +9054,7 @@ dependencies = [
 [[package]]
 name = "wgpu-sync"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d69b34b28350a5c6690d7023ebf72be32c9d1abed381045a0b6bdc067f20ba8"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
 dependencies = [
  "cfg-if",
  "lock_api",
@@ -9078,8 +9067,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0862eb6089dfbf04cf0a669346e700bd80299dba6c523c648b0d3fa57b155878"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -9129,7 +9117,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

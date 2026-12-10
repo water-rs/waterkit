@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/water-rs/waterkit/compare/waterkit-video-processing-v0.2.1...waterkit-video-processing-v0.3.0) - 2026-12-10
+
+### Added
+
+- [**breaking**] upgrade wgpu to 31.0.1
+
 ## [0.2.1](https://github.com/water-rs/waterkit/compare/waterkit-video-processing-v0.2.0...waterkit-video-processing-v0.2.1) - 2026-12-09
 
 ### Added

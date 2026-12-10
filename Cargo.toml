@@ -178,7 +178,7 @@ waterkit-sensor = { path = "device/sensor", version = "0.3.1" }
 # `software-decode` (rav1d + image decoding) and `software-encode` (adds rav1e)
 # explicitly.
 waterkit-codec = { path = "multimedia/codec", version = "0.3.1", default-features = false }
-shaderloom = { version = "0.2.1", default-features = false }
+shaderloom = { version = "0.4.0", default-features = false }
 waterkit-screen = { path = "platform/screen", version = "0.3.1" }
 waterkit-system = { path = "platform/system", version = "0.3.1" }
 waterkit-video = { path = "multimedia/video", version = "0.3.1" }
@@ -220,8 +220,8 @@ async-process = "2"
 base64 = "0.23"
 hex = "0.4"
 sha2 = "0.11"
-wgpu = "30.0.2"
-wgpu-hal = { version = "30.0.2", features = ["metal"] }
+wgpu = "31.0.1"
+wgpu-hal = { version = "31.0.1", features = ["metal"] }
 
 # Common
 log = "0.4"
@@ -284,7 +284,7 @@ objc2-user-notifications = { version = "0.3", default-features = false }
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false }
 objc = "0.2"
 # Zero-copy import of platform frame buffers into wgpu textures.
-wgpu-external-frame = "0.4.0"
+wgpu-external-frame = "0.5.0"
 
 # Security
 keyring = "4"

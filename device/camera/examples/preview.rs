@@ -289,7 +289,7 @@ impl ApplicationHandler for App {
         let surface_format = surface_caps
             .formats
             .iter()
-            .find(|f| !f.is_srgb())
+            .find(|f| !f.has_srgb_suffix())
             .copied()
             .expect("the window surface offers no non-sRGB format");
 

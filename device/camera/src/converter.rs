@@ -290,6 +290,7 @@ impl FrameConverter {
                 .union(wgpu::TextureUsages::TEXTURE_BINDING)
                 .union(wgpu::TextureUsages::COPY_SRC),
             view_formats: &[],
+            texture_binding_view_dimension: None,
         }
     }
 

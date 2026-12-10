@@ -181,7 +181,7 @@ impl State {
             .formats
             .iter()
             .copied()
-            .find(|format| !format.is_srgb())
+            .find(|format| !format.has_srgb_suffix())
             .ok_or("the window surface offers no non-sRGB format")?;
 
         let config = wgpu::SurfaceConfiguration {

@@ -179,6 +179,7 @@ impl FrameUploader {
                     | wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             self.queue.write_texture(
                 texture.as_image_copy(),

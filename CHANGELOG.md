@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/water-rs/waterkit/compare/waterkit-v0.3.1...waterkit-v0.4.0) - 2026-12-10
+
+### Added
+
+- [**breaking**] upgrade wgpu to 31.0.1
+
+### Fixed
+
+- *(deps)* resolve gpu-allocator against windows 0.62
+- *(deps)* patch wgpu-hal for iOS Simulator ICB abort
+
 ## [0.3.1](https://github.com/water-rs/waterkit/compare/waterkit-v0.3.0...waterkit-v0.3.1) - 2026-12-09
 
 ### Added

@@ -4,8 +4,6 @@ permissions:
   contents: read
   checks: write
   id-token: write
-  # dorny/paths-filter lists a pull request's changed files.
-  pull-requests: read
 
 on:
   # Integration branches only: a topic branch that also has a pull request
@@ -37,49 +35,46 @@ jobs:
     steps:
       - run: echo "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME} is not a release bump"
 
-  changes:
-    # Classify whether a change can affect `feature-checks` (`--no-dev-deps`).
-    # Pull requests touching only harnesses, tests, docs, or unrelated
-    # workflows skip the 15-20 minute `cargo hack` sweep; `main` pushes always
-    # run it.
-    name: Changes
+  # Which crates this change can reach: the changed crates plus everything
+  # that depends on them, from the shared affected-crates tool's report.
+  # Pull requests diff against their base branch and pushes against their
+  # `before` sha; an empty base selects the whole workspace. A path no rule
+  # in .github/affected-rules.toml names selects the whole workspace; prose
+  # selects nothing.
+  #
+  # Per-job gates are the rules file's [[group]] lanes: `groups` carries
+  # each lane's verdict. `packages` is the affected set ("workspace" for
+  # the whole workspace, empty for prose) and `filterset` it as a nextest
+  # filterset — `all()` for the whole workspace, `none()` for an empty
+  # one, so consumers can always pass it to `-E`.
+  scope:
+    name: Affected scope
     needs: bump
     if: needs.bump.result == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
-      features: ${{ steps.filter.outputs.features }}
+      packages: ${{ steps.scope.outputs.packages }}
+      filterset: ${{ steps.scope.outputs.nextest-filterset }}
+      groups: ${{ steps.scope.outputs.groups }}
     steps:
+      # The tool diffs from the merge-base with the base revision, which
+      # needs the history rather than a shallow clone.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: dorny/paths-filter@v3
-        id: filter
+      - uses: dtolnay/rust-toolchain@stable
+      - id: scope
+        uses: lexoliu/affected-crates@v0.0.2
         with:
-          base: ${{ github.ref_name }}
-          filters: |
-            features:
-              - "**/Cargo.toml"
-              - "**/Cargo.lock"
-              - "rust-toolchain*"
-              - ".cargo/**"
-              - "src/**"
-              - "core/**"
-              - "platform/**"
-              - "device/**"
-              - "multimedia/**"
-              - "identity/**"
-              - "sharing/**"
-              - "utils/build/**"
-              - "flake.nix"
-              - "flake.lock"
-              - ".github/workflows/ci.yml"
-              - ".github/actions/setup-linux-deps/**"
-              - ".github/scripts/export-nix-env.py"
+          base: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000') && github.event.before || '' }}
+          rules: .github/affected-rules.toml
+          locked: "true"
 
   fmt:
     name: Format
-    needs: bump
+    needs: [bump, scope]
+    if: needs.scope.outputs.packages != ''
     runs-on: ubuntu-latest
     # The slowest job takes about 9 minutes; a hung step must fail the
     # run instead of holding a runner until the 6-hour default.
@@ -93,7 +88,8 @@ jobs:
 
   clippy:
     name: Clippy (${{ matrix.os }})
-    needs: bump
+    needs: [bump, scope]
+    if: needs.scope.outputs.packages != ''
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -132,7 +128,8 @@ jobs:
 
   cross-clippy:
     name: Clippy (${{ matrix.target }})
-    needs: bump
+    needs: [bump, scope]
+    if: needs.scope.outputs.packages != ''
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -227,7 +224,8 @@ jobs:
 
   coverage:
     name: Coverage
-    needs: bump
+    needs: [bump, scope]
+    if: needs.scope.outputs.packages != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -250,7 +248,13 @@ jobs:
           shared-key: ci-ubuntu
       - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: taiki-e/install-action@nextest
-      - run: >
+      # The filterset narrows which tests run, never which packages build:
+      # the `--workspace` flags keep the dependency resolution the warm
+      # cache holds, and `all()` for a workspace scope runs every test.
+      - shell: bash
+        env:
+          FILTERSET: ${{ needs.scope.outputs.filterset }}
+        run: >
           cargo llvm-cov nextest --all-features --workspace --lcov --output-path lcov.info
           --exclude waterkit-audio-test
           --exclude waterkit-biometric-test
@@ -263,6 +267,7 @@ jobs:
           --exclude waterkit-vision-test
           --exclude waterkit-test-ios
           --exclude waterkit-test-android
+          --no-tests=pass -E "$FILTERSET"
       - uses: codecov/codecov-action@v4
         with:
           use_oidc: true
@@ -298,8 +303,8 @@ jobs:
 
   feature-checks:
     name: Features
-    needs: [bump, changes]
-    if: needs.bump.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.features == 'true')
+    needs: [bump, scope]
+    if: needs.bump.result == 'success' && (github.event_name == 'push' || fromJSON(needs.scope.outputs.groups).features.hit)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -325,15 +330,21 @@ jobs:
 
   test:
     name: Test
-    needs: bump
+    needs: [bump, scope]
+    if: needs.scope.outputs.packages != ''
     uses: ./.github/workflows/test.yml
+    with:
+      filterset: ${{ needs.scope.outputs.filterset }}
+      android-e2e: ${{ fromJSON(needs.scope.outputs.groups)['android-e2e'].hit }}
+      ios-e2e: ${{ fromJSON(needs.scope.outputs.groups)['ios-e2e'].hit }}
+      macos-harnesses: ${{ needs.scope.outputs.groups }}
 
   result:
     # The single check the `main` ruleset requires: it passes when every
     # job passed or was skipped (release-plz bump pull requests skip all).
     name: CI result
     if: always()
-    needs: [bump, changes, fmt, clippy, cross-clippy, coverage, typos, audit, feature-checks, test]
+    needs: [bump, scope, fmt, clippy, cross-clippy, coverage, typos, audit, feature-checks, test]
     runs-on: ubuntu-latest
     steps:
       - name: Check job results

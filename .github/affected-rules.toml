@@ -1,0 +1,122 @@
+# Determinator rules for the CI scope job (ci.yml `scope`), read by the
+# shared lexoliu/affected-crates tool.
+#
+# A changed file under a package's directory already belongs to that
+# package (the determinator's ancestor matching), so these rules only map
+# what lies outside every package. The root `waterkit` package's
+# directory is the repository root, so a top-level path no rule names
+# resolves only to it by directory and the tool reports it as unmatched,
+# which selects the whole workspace: an unlisted path widens the run
+# rather than narrowing it.
+
+# The lockfile, workspace manifest, toolchain, cargo-level configuration
+# and the nix dev shell can change every build a job runs.
+[[path-rule]]
+globs = [
+    "Cargo.lock",
+    "Cargo.toml",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    ".cargo/**",
+    ".config/**",
+    "flake.nix",
+    "flake.lock",
+]
+mark-changed = "all"
+
+# Lint, format and dependency-policy configuration applies to every
+# crate's gate run. The determinator's defaults mark `clippy.toml` and
+# `rustfmt.toml` as changing nothing, which is wrong for these jobs.
+[[path-rule]]
+globs = [
+    "clippy.toml",
+    "Clippy.toml",
+    "rustfmt.toml",
+    ".rustfmt.toml",
+    "deny.toml",
+]
+mark-changed = "all"
+
+# The CI entry points — the scope workflow, the test workflow it calls,
+# the composite actions and scripts they run, and this file — can change
+# what every job runs, so a change there is verified against the whole
+# workspace.
+[[path-rule]]
+globs = [
+    ".github/workflows/ci.yml",
+    ".github/workflows/test.yml",
+    ".github/actions/**",
+    ".github/scripts/**",
+    ".github/affected-rules.toml",
+]
+mark-changed = "all"
+
+# Other workflows do not alter Rust compilation; prose and repository
+# metadata outside every package select nothing. These globs are
+# deliberately not `**/`: a markdown file inside a package is owned by
+# that package, because `include_str!` and `#![doc]` may compile it into
+# a crate.
+[[path-rule]]
+globs = [
+    ".github/workflows/**",
+    "*.md",
+    "LICENSE*",
+    ".gitignore",
+    ".gitattributes",
+    "release-plz.toml",
+    ".typos.toml",
+    ".github/ISSUE_TEMPLATE/**",
+]
+mark-changed = []
+
+# `[[group]]` lanes read by ci.yml's consumers: each downstream job reads
+# its own lane's `hit`.
+
+# The cargo-hack feature sweep covers the published crates only: the test
+# harnesses, benches and demos are applications no feature check can
+# reach, so they stay out of the lane (`waterkit-*-test` is exactly the
+# tests/macos/* members).
+[[group]]
+name = "features"
+packages = ["*"]
+exclude = [
+    "waterkit-test",
+    "waterkit-test-report",
+    "waterkit-build",
+    "waterkit-test-android",
+    "waterkit-test-ios",
+    "waterkit-test-linux",
+    "waterkit-test-windows",
+    "waterkit-dialog-demo",
+    "waterkit-codec-bench",
+    "waterkit-*-test",
+]
+
+# The device E2E jobs run `waterkit-test`, which builds and drives the
+# platform harness library: `cargo run -p waterkit-test -- android .`
+# builds `waterkit-test-android`, `ios .` builds `waterkit-test-ios`.
+[[group]]
+name = "android-e2e"
+packages = ["waterkit-test-android", "waterkit-test"]
+
+[[group]]
+name = "ios-e2e"
+packages = ["waterkit-test-ios", "waterkit-test"]
+
+# Each macOS harness step builds that directory's package through
+# `cargo run -p waterkit-test -- macos tests/macos/<x>`.
+[[group]]
+name = "macos-sensor"
+packages = ["waterkit-sensor-test", "waterkit-test"]
+
+[[group]]
+name = "macos-location"
+packages = ["waterkit-location-test", "waterkit-test"]
+
+[[group]]
+name = "macos-passkey"
+packages = ["waterkit-passkey-test", "waterkit-test"]
+
+[[group]]
+name = "macos-menu"
+packages = ["waterkit-menu-test", "waterkit-test"]

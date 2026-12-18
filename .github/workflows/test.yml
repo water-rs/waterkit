@@ -74,7 +74,10 @@ jobs:
       # report every failing test and doctest of the run, not only the first.
       # The filterset narrows which tests run; the `--workspace` build flags
       # stay so the package resolution matches the warm cache.
+      # bash, not the runner default: PowerShell reads `$FILTERSET` as its
+      # own variable, not the environment's.
       - id: unit_tests
+        shell: bash
         env:
           FILTERSET: ${{ inputs.filterset }}
         run: cargo nextest run --workspace --all-features --no-fail-fast --no-tests=pass -E "$FILTERSET"

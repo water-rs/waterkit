@@ -2,6 +2,25 @@ name: Test
 
 on:
   workflow_call:
+    inputs:
+      # The affected scope's nextest filterset: `all()` runs every test,
+      # `none()` none of them. It narrows what runs, never what is built.
+      filterset:
+        required: true
+        type: string
+      # The scope's `android-e2e` lane hit: run the Android device job.
+      android-e2e:
+        required: true
+        type: boolean
+      # The scope's `ios-e2e` lane hit: run the iOS device job.
+      ios-e2e:
+        required: true
+        type: boolean
+      # The scope's `groups` JSON; each macOS harness step reads its own
+      # `macos-<x>` lane's `hit` out of it.
+      macos-harnesses:
+        required: true
+        type: string
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -53,8 +72,12 @@ jobs:
       - run: cargo nextest list --workspace --all-targets
       # `--no-fail-fast`, and running the doctests even when a unit test failed:
       # report every failing test and doctest of the run, not only the first.
+      # The filterset narrows which tests run; the `--workspace` build flags
+      # stay so the package resolution matches the warm cache.
       - id: unit_tests
-        run: cargo nextest run --workspace --all-features --no-fail-fast
+        env:
+          FILTERSET: ${{ inputs.filterset }}
+        run: cargo nextest run --workspace --all-features --no-fail-fast --no-tests=pass -E "$FILTERSET"
       - if: ${{ success() || steps.unit_tests.outcome == 'failure' }}
         run: cargo test --doc --workspace --all-features --no-fail-fast
       # CLIPBOARD and PRIMARY in a Wayland session without data-control must
@@ -77,21 +100,25 @@ jobs:
         run: >
           cargo nextest run --workspace --all-features
           -E 'package(waterkit-clipboard) & (test(=clipboard_round_trip) | test(=primary_selection_round_trip))'
+      # Each harness step runs only when its scope lane hit: the harness's
+      # own package or the `waterkit-test` runner changed, or a library
+      # they depend on did.
       - name: Run macOS sensor integration harness
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && fromJSON(inputs['macos-harnesses'])['macos-sensor'].hit
         run: cargo run -p waterkit-test -- macos tests/macos/sensor
       - name: Run macOS location integration harness
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && fromJSON(inputs['macos-harnesses'])['macos-location'].hit
         run: cargo run -p waterkit-test -- macos tests/macos/location
       - name: Run macOS passkey integration harness
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && fromJSON(inputs['macos-harnesses'])['macos-passkey'].hit
         run: cargo run -p waterkit-test -- macos tests/macos/passkey
       - name: Run macOS menu integration harness
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && fromJSON(inputs['macos-harnesses'])['macos-menu'].hit
         run: cargo run -p waterkit-test -- macos tests/macos/menu
 
   android-device-e2e:
     name: Android device E2E
+    if: inputs['android-e2e']
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -144,6 +171,7 @@ jobs:
 
   ios-device-e2e:
     name: iOS device E2E
+    if: inputs['ios-e2e']
     # StoreKit Test cannot load a configuration outside an Xcode debug
     # session on the iOS 26.3-26.5 simulator runtimes (FB22237318), the
     # newest on macos-latest; the xcode-27 image carries the iOS 27 runtime.

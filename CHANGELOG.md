@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/water-rs/waterkit/compare/waterkit-v0.4.0...waterkit-v0.4.1) - 2026-12-20
+
+### Fixed
+
+- *(notification)* post desktop notifications without notify-rust
+- *(ci)* restrict weekly dependency updates to the bot report
+
+### Other
+
+- run the filterset step under bash
+- select the affected scope with affected-crates groups
+
 ## [0.4.0](https://github.com/water-rs/waterkit/compare/waterkit-v0.3.1...waterkit-v0.4.0) - 2026-12-10
 
 ### Added

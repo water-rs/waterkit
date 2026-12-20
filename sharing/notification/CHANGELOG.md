@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/water-rs/waterkit/compare/waterkit-notification-v0.4.0...waterkit-notification-v0.5.0) - 2026-12-20
+
+### Fixed
+
+- *(notification)* post desktop notifications without notify-rust
+
 ## [0.3.1](https://github.com/water-rs/waterkit/compare/waterkit-notification-v0.3.0...waterkit-notification-v0.3.1) - 2026-12-09
 
 ### Other

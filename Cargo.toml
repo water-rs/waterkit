@@ -368,7 +368,6 @@ tempfile = { version = "3.27", default-features = false }
 x11rb = "0.14"
 wayland-sys = { version = "0.31.11", features = ["dlopen"] }
 xcap = "0.9.10"
-notify-rust = "4"
 futures-timer = "3"
 swift-rs = "1.0.9"
 sys-locale = "0.3"

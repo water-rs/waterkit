@@ -1,16 +1,14 @@
 //! macOS notification implementation.
 //!
 //! For bundled apps: Uses `UserNotifications` framework (supports actions).
-//! For CLI/unbundled apps: Uses notify-rust (no actions support).
+//! For CLI/unbundled apps: Uses mac-notification-sys (no actions support).
+
+use mac_notification_sys::Notification as DesktopNotification;
 
 use crate::{Notification, NotificationError};
 
 /// Handle to a shown notification.
-#[derive(Debug)]
-pub struct NotificationHandleInner {
-    #[allow(dead_code)]
-    desktop_handle: Option<super::desktop::NotificationHandleInner>,
-}
+pub use super::apple::NotificationHandleInner;
 
 /// Check if running in a bundled macOS app.
 ///
@@ -38,26 +36,57 @@ fn is_bundled_app() -> bool {
 pub async fn show_notification(
     notification: &Notification,
 ) -> Result<NotificationHandleInner, NotificationError> {
-    // Try native UserNotifications first (for bundled apps)
+    // Native UserNotifications is reachable only inside an app bundle.
     if is_bundled_app() {
-        super::apple::show_notification(notification).await?;
-        return Ok(NotificationHandleInner {
-            desktop_handle: None,
-        });
+        return super::apple::show_notification(notification).await;
     }
 
-    // Not a bundled app - check if actions were requested
-    if !notification.actions.is_empty() {
+    unbundled_notification(notification)?
+        .send()
+        .map_err(|error| NotificationError::Platform(error.to_string()))?;
+    Ok(NotificationHandleInner)
+}
+
+/// The `NSUserNotificationCenter` request for a CLI/unbundled app, which cannot
+/// carry actions or text input actions.
+fn unbundled_notification(
+    notification: &Notification,
+) -> Result<DesktopNotification<'_>, NotificationError> {
+    if !notification.actions.is_empty() || !notification.text_input_actions.is_empty() {
         return Err(NotificationError::Platform(
             "notification actions require a bundled macOS app; \
              run from an .app bundle or remove actions"
                 .into(),
         ));
     }
+    let mut request = DesktopNotification::default();
+    request
+        .title(&notification.title)
+        .message(&notification.body)
+        .maybe_subtitle(notification.subtitle.as_deref())
+        .asynchronous(true);
+    Ok(request)
+}
 
-    // Use notify-rust for unbundled apps (basic notifications only)
-    let handle = super::desktop::show_notification(notification).await?;
-    Ok(NotificationHandleInner {
-        desktop_handle: Some(handle),
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, TextInputAction};
+
+    #[test]
+    fn unbundled_apps_can_post_text_but_cannot_offer_actions() {
+        let note = Notification::new()
+            .title("Download")
+            .subtitle("Images")
+            .body("Complete");
+        assert!(unbundled_notification(&note).is_ok());
+        for interactive in [
+            note.clone().action(Action::new("Show", "waterkit://show")),
+            note.text_input_action(TextInputAction::new("reply", "Reply")),
+        ] {
+            assert!(
+                matches!(unbundled_notification(&interactive), Err(NotificationError::Platform(message)) if message.contains("bundled macOS app"))
+            );
+        }
+    }
 }

@@ -107,7 +107,7 @@ Notification::new()
 | Platform | Backend |
 |----------|---------|
 | Linux | D-Bus (freedesktop.org notifications) |
-| macOS | `UserNotifications` (bundled apps) / `notify-rust` (CLI) |
+| macOS | `UserNotifications` (bundled apps) / `mac-notification-sys` (CLI) |
 | Windows | `WinRT` `Windows.UI.Notifications` via `windows` |
 | iOS | `UserNotifications` framework |
 | Android | `NotificationManager` with channels |

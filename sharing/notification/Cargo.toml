@@ -18,10 +18,6 @@ futures.workspace = true
 thiserror.workspace = true
 uuid = { version = "1", features = ["v4", "v5"] }
 
-# Desktop platforms where notify-rust does not pull in tauri-winrt-notification
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-notify-rust = { workspace = true }
-
 # Windows - direct WinRT toasts through windows-rs
 [target.'cfg(target_os = "windows")'.dependencies]
 url = { workspace = true }
@@ -40,9 +36,13 @@ windows = { workspace = true, features = [
 ] }
 windows-registry = { workspace = true }
 
-# Linux - for opening URLs when action buttons are clicked
+# Linux - freedesktop notifications over D-Bus; `open` follows action URLs
 [target.'cfg(target_os = "linux")'.dependencies]
 open = "5"
+zbus.workspace = true
+tracing.workspace = true
+url.workspace = true
+smol = { version = "2.0.2", default-features = false }
 
 # Apple platforms (iOS, macOS) - native UserNotifications through objc2
 [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
@@ -81,9 +81,11 @@ objc2-ui-kit = { workspace = true, features = [
     "block2",
 ] }
 
-# macOS - action URLs open through NSWorkspace
+# macOS - action URLs open through NSWorkspace; unbundled apps post through
+# NSUserNotificationCenter instead of the UserNotifications framework
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { workspace = true, features = ["NSWorkspace"] }
+mac-notification-sys = { version = "0.6.16", default-features = false }
 
 # Android
 [target.'cfg(target_os = "android")'.dependencies]

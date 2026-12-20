@@ -340,7 +340,7 @@ pub enum NotificationResponse {
 /// ```
 #[derive(Debug)]
 pub struct NotificationHandle {
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     inner: sys::NotificationHandleInner,
     id: String,
 }
@@ -354,6 +354,8 @@ impl NotificationHandle {
     pub fn update(&self) -> Notification {
         Notification {
             id: Some(self.id.clone()),
+            #[cfg(target_os = "linux")]
+            replacement: Some(self.inner.clone()),
             ..Default::default()
         }
     }
@@ -373,6 +375,8 @@ pub struct Notification {
     pub(crate) timeout: Timeout,
     pub(crate) actions: Vec<Action>,
     pub(crate) text_input_actions: Vec<TextInputAction>,
+    #[cfg(target_os = "linux")]
+    pub(crate) replacement: Option<sys::NotificationHandleInner>,
 }
 
 impl Notification {
@@ -391,6 +395,8 @@ impl Notification {
             timeout: Timeout::Default,
             actions: Vec::new(),
             text_input_actions: Vec::new(),
+            #[cfg(target_os = "linux")]
+            replacement: None,
         }
     }
 

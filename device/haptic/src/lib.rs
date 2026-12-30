@@ -117,44 +117,6 @@ impl Default for Intensity {
     }
 }
 
-#[cfg(test)]
-mod intensity_tests {
-    use super::Intensity;
-
-    #[test]
-    fn new_accepts_boundaries() {
-        assert_eq!(
-            Intensity::new(0.0)
-                .expect("valid intensity")
-                .value()
-                .to_bits(),
-            0.0_f32.to_bits()
-        );
-        assert_eq!(
-            Intensity::new(1.0)
-                .expect("valid intensity")
-                .value()
-                .to_bits(),
-            1.0_f32.to_bits()
-        );
-        assert_eq!(
-            Intensity::new(0.7)
-                .expect("valid intensity")
-                .value()
-                .to_bits(),
-            0.7_f32.to_bits()
-        );
-    }
-
-    #[test]
-    fn new_rejects_nan_and_out_of_range() {
-        assert!(Intensity::new(f32::NAN).is_err());
-        assert!(Intensity::new(f32::INFINITY).is_err());
-        assert!(Intensity::new(-0.1).is_err());
-        assert!(Intensity::new(1.1).is_err());
-    }
-}
-
 /// A single step in a haptic pattern.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -378,5 +340,43 @@ impl Haptic {
             return Err(HapticError::InvalidPattern("pattern is empty".into()));
         }
         sys::play_pattern(pattern).await
+    }
+}
+
+#[cfg(test)]
+mod intensity_tests {
+    use super::Intensity;
+
+    #[test]
+    fn new_accepts_boundaries() {
+        assert_eq!(
+            Intensity::new(0.0)
+                .expect("valid intensity")
+                .value()
+                .to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            Intensity::new(1.0)
+                .expect("valid intensity")
+                .value()
+                .to_bits(),
+            1.0_f32.to_bits()
+        );
+        assert_eq!(
+            Intensity::new(0.7)
+                .expect("valid intensity")
+                .value()
+                .to_bits(),
+            0.7_f32.to_bits()
+        );
+    }
+
+    #[test]
+    fn new_rejects_nan_and_out_of_range() {
+        assert!(Intensity::new(f32::NAN).is_err());
+        assert!(Intensity::new(f32::INFINITY).is_err());
+        assert!(Intensity::new(-0.1).is_err());
+        assert!(Intensity::new(1.1).is_err());
     }
 }

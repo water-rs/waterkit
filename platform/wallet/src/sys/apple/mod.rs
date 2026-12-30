@@ -59,7 +59,7 @@ impl PKAddPassesViewController {
             passes: &NSArray<PKPass>,
         ) -> Option<Retained<Self>>;
 
-        /// `delegate` is an `assign` (non-retaining) property per the PassKit
+        /// `delegate` is an `assign` (non-retaining) property per the `PassKit`
         /// header; the delegate keeps itself alive through its ivars.
         #[unsafe(method(setDelegate:))]
         #[unsafe(method_family = none)]
@@ -78,10 +78,6 @@ extern_protocol!(
     ///
     /// Implementations must implement the required
     /// `addPassesViewControllerDidFinish:` callback.
-    #[expect(
-        clippy::missing_safety_doc,
-        reason = "clippy does not pick up doc comments written inside `extern_protocol!` input"
-    )]
     pub unsafe trait PKAddPassesViewControllerDelegate: NSObjectProtocol {
         /// Called when the user has finished reviewing the add-pass flow.
         #[unsafe(method(addPassesViewControllerDidFinish:))]

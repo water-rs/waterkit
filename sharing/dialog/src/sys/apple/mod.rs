@@ -46,7 +46,7 @@ use crate::{
 };
 
 extern_class!(
-    /// `PHPickerViewController` (PhotosUI). `objc2-photos-ui` 0.3 generates
+    /// `PHPickerViewController` (`PhotosUI`). `objc2-photos-ui` 0.3 generates
     /// this class for macOS only, so the iOS binding is declared here with
     /// the two members this port needs.
     ///
@@ -66,11 +66,7 @@ extern_protocol!(
     /// See also [Apple's documentation](https://developer.apple.com/documentation/photosui/phpickerviewcontrollerdelegate?language=objc)
     /// # Safety
     /// The delegate is stored weakly by `PHPickerViewController`; it must be
-    /// a `MainThreadOnly` NSObject subclass conforming to the protocol.
-    #[expect(
-        clippy::missing_safety_doc,
-        reason = "the emitted trait cannot carry a # Safety section the lint can see through extern_protocol!"
-    )]
+    /// a `MainThreadOnly` `NSObject` subclass conforming to the protocol.
     pub unsafe trait PHPickerViewControllerDelegate:
         NSObjectProtocol + MainThreadOnly
     {

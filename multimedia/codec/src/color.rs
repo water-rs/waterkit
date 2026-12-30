@@ -85,8 +85,8 @@ pub fn video_color_uniform(
             DecodedPixelLayout::Nv12 => 0,
             DecodedPixelLayout::P010 => 1,
         },
-        max_content_light_nits: color.content_light_level.map_or_else(
-            || match color.transfer {
+        max_content_light_nits: color.content_light_level.map_or(
+            match color.transfer {
                 TransferFunction::Sdr => SDR_REFERENCE_WHITE_NITS,
                 TransferFunction::Pq => 10_000.0,
                 TransferFunction::Hlg => 1_000.0,

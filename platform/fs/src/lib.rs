@@ -368,7 +368,7 @@ pub(crate) fn cache_path_candidate(base_dir: &Path, file_name: &OsStr, index: us
     let file_path = Path::new(file_name);
     let stem = file_path
         .file_stem()
-        .map_or_else(|| Cow::Borrowed("file"), |stem| stem.to_string_lossy());
+        .map_or(Cow::Borrowed("file"), |stem| stem.to_string_lossy());
     let extension = file_path
         .extension()
         .map(|extension| extension.to_string_lossy().to_string());

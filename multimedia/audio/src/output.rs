@@ -113,6 +113,33 @@ impl AudioOutput {
     pub const fn selected_device(&self) -> Option<&AudioDevice> {
         self.device.as_ref()
     }
+
+    #[cfg(any(feature = "streaming", not(target_os = "ios")))]
+    pub(crate) fn open_stream(&self) -> Result<rodio::MixerDeviceSink, PlayerError> {
+        use rodio::DeviceSinkBuilder;
+
+        #[cfg(target_os = "ios")]
+        let builder = {
+            if self.selected_device().is_some() {
+                return Err(PlayerError::OutputDeviceSelectionUnavailable);
+            }
+            DeviceSinkBuilder::from_default_device()
+        };
+        #[cfg(not(target_os = "ios"))]
+        let builder = self
+            .selected_device()
+            .map_or_else(DeviceSinkBuilder::from_default_device, |device| {
+                DeviceSinkBuilder::from_device(device.handle.clone())
+            });
+        // Rodio estimates a fixed buffer from the sample rate. Even the
+        // default device can reject that size on a low-latency route.
+        builder
+            .and_then(|sink| {
+                sink.with_buffer_size(rodio::cpal::BufferSize::Default)
+                    .open_stream()
+            })
+            .map_err(|error| PlayerError::OutputInitFailed(error.to_string()))
+    }
 }
 
 /// Errors that can occur during audio playback.
@@ -153,5 +180,37 @@ pub enum PlayerError {
 impl From<MediaError> for PlayerError {
     fn from(error: MediaError) -> Self {
         Self::Unknown(error.to_string())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::{AudioDevice, AudioOutput};
+    use rodio::cpal::{
+        BufferSize, default_host,
+        traits::{DeviceTrait as _, HostTrait as _},
+    };
+
+    #[test]
+    #[ignore = "requires an audio output device"]
+    fn system_and_selected_output_use_device_buffer_size() {
+        let handle = default_host()
+            .default_output_device()
+            .expect("default output device");
+        let device = AudioDevice {
+            name: handle
+                .description()
+                .expect("device description")
+                .name()
+                .to_owned(),
+            handle,
+        };
+        for output in [
+            AudioOutput::system_default(),
+            AudioOutput::on_device(&device),
+        ] {
+            let stream = output.open_stream().expect("open output");
+            assert!(matches!(stream.config().buffer_size(), BufferSize::Default));
+        }
     }
 }

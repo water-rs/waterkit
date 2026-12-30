@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rodio::buffer::SamplesBuffer;
-use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+use rodio::{Player, Source};
 use smallvec::SmallVec;
 
 use crate::playback_rate::{
@@ -838,7 +838,7 @@ impl StreamingAudioPlayer {
         let output_thread = std::thread::Builder::new()
             .name(String::from("waterkit-pcm-output"))
             .spawn(move || {
-                let output = open_stream(&output).and_then(|stream| {
+                let output = output.open_stream().and_then(|stream| {
                     let mut state = OutputState::new(
                         stream.mixer(),
                         Arc::clone(&output_generation),
@@ -1213,23 +1213,6 @@ impl Drop for StreamingAudioPlayer {
                 .expect("PCM output thread must not panic during shutdown");
         }
     }
-}
-
-fn open_stream(output: &AudioOutput) -> Result<MixerDeviceSink, PlayerError> {
-    #[cfg(target_os = "ios")]
-    if output.selected_device().is_some() {
-        return Err(PlayerError::OutputDeviceSelectionUnavailable);
-    }
-
-    #[cfg(not(target_os = "ios"))]
-    if let Some(device) = output.selected_device() {
-        return DeviceSinkBuilder::from_device(device.handle.clone())
-            .and_then(DeviceSinkBuilder::open_stream)
-            .map_err(|error| PlayerError::OutputInitFailed(error.to_string()));
-    }
-
-    DeviceSinkBuilder::open_default_sink()
-        .map_err(|error| PlayerError::OutputInitFailed(error.to_string()))
 }
 
 fn timeline_overflow_error(label: &str) -> PlayerError {

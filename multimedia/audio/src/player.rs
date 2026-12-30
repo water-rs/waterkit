@@ -17,7 +17,7 @@ use crate::{
 };
 use futures::Stream;
 use lofty::prelude::*;
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source, SpatialPlayer};
+use rodio::{Decoder, Player, Source, SpatialPlayer};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -473,7 +473,7 @@ struct RuntimeOwnership {
 #[cfg(target_family = "wasm")]
 struct RuntimeOwnership {
     /// Owned purely for its lifetime: playback ends when the player drops.
-    _stream: MixerDeviceSink,
+    _stream: rodio::MixerDeviceSink,
 }
 
 struct RuntimeHandles {
@@ -538,17 +538,6 @@ impl std::fmt::Debug for AudioPlayer {
 }
 
 impl AudioPlayer {
-    /// Open the platform output stream for `output`.
-    fn open_output_stream(output: &AudioOutput) -> Result<MixerDeviceSink, PlayerError> {
-        output
-            .selected_device()
-            .map_or_else(DeviceSinkBuilder::open_default_sink, |device| {
-                DeviceSinkBuilder::from_device(device.handle.clone())
-                    .and_then(DeviceSinkBuilder::open_stream)
-            })
-            .map_err(|e| PlayerError::OutputInitFailed(e.to_string()))
-    }
-
     /// Native runtime: a background thread owns the output stream and parks
     /// in `wait_blocking` until the player signals shutdown.
     #[cfg(not(target_family = "wasm"))]
@@ -563,7 +552,7 @@ impl AudioPlayer {
 
         let background_thread = {
             std::thread::spawn(move || {
-                let stream = match Self::open_output_stream(&output) {
+                let stream = match output.open_stream() {
                     Ok(stream) => stream,
                     Err(e) => {
                         let _ = handle_tx.send(Err(e));
@@ -601,7 +590,7 @@ impl AudioPlayer {
     /// drops the stream and ends playback.
     #[cfg(target_family = "wasm")]
     fn initialize_runtime(output: &AudioOutput) -> Result<RuntimeHandles, PlayerError> {
-        let stream = Self::open_output_stream(output)?;
+        let stream = output.open_stream()?;
         let mixer = stream.mixer().clone();
 
         let media_session = MediaSessionHandle::new(MediaSession::new()?);

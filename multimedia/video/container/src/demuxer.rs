@@ -171,7 +171,7 @@ impl VideoReader {
                 "missing video track metadata for track {video_track_id}"
             ))
         })?;
-        let indexed = index_track_samples(path_ref, track)?;
+        let indexed = index_track_samples(path_ref, track, reader.timescale())?;
         let fragmented_samples = indexed
             .locations
             .map(|locations| {
@@ -473,6 +473,8 @@ pub struct SampleLocation {
 pub struct IndexedTrackSamples {
     /// Decode-order sample metadata.
     pub metas: Vec<SampleMeta>,
+    /// Movie timeline shift in track ticks. Decode preroll may precede zero.
+    pub decode_shift: i64,
     /// Decode-order payload byte ranges for fragmented tracks.
     pub locations: Option<Vec<SampleLocation>>,
 }
@@ -490,11 +492,86 @@ pub struct IndexedTrackSamples {
 pub fn index_track_samples(
     path: &Path,
     track: &mp4::Mp4Track,
+    movie_timescale: u32,
 ) -> Result<IndexedTrackSamples, VideoError> {
-    if track.trafs.is_empty() {
-        return index_progressive_samples(track);
+    if !track.trafs.is_empty() {
+        return index_fragment_samples(path, track);
     }
-    index_fragment_samples(path, track)
+    let mut samples = index_progressive_samples(track)?;
+    let shift = presentation_shift(track, movie_timescale, &samples.metas)?;
+    if shift != 0 {
+        for sample in &mut samples.metas {
+            sample.presentation_time = sample
+                .presentation_time
+                .checked_add_signed(shift)
+                .ok_or_else(|| {
+                    VideoError::Container("MP4 edited presentation time exceeds u64 ticks".into())
+                })?;
+        }
+        samples.decode_shift = shift;
+    }
+    Ok(samples)
+}
+
+// ISO/IEC 14496-12, Edit List Box. A full-span edit at unit rate is
+// a translation. Trims, dwells and repeated segments are not translations.
+fn presentation_shift(
+    track: &mp4::Mp4Track,
+    movie_timescale: u32,
+    samples: &[SampleMeta],
+) -> Result<i64, VideoError> {
+    let Some(list) = track
+        .trak
+        .edts
+        .as_ref()
+        .and_then(|edits| edits.elst.as_ref())
+    else {
+        return Ok(0);
+    };
+    // mp4 exposes the signed media_time field as its unsigned wire bits.
+    let empty = match list.version {
+        0 => u64::from(u32::MAX),
+        1 => u64::MAX,
+        version => {
+            return Err(VideoError::Container(format!(
+                "invalid MP4 elst version {version}"
+            )));
+        }
+    };
+    let (gap, edit) = match list.entries.as_slice() {
+        [edit] => (0, edit),
+        [lead, edit] if lead.media_time == empty => (lead.segment_duration, edit),
+        _ => return Ok(0),
+    };
+    if edit.media_rate != 1
+        || edit.media_rate_fraction != 0
+        || edit.media_time == empty
+        || (edit.media_time == 0 && gap == 0)
+    {
+        return Ok(0);
+    }
+    if movie_timescale == 0 || track.timescale() == 0 {
+        return Err(VideoError::Container("zero MP4 edit timescale".into()));
+    }
+    let movie = u128::from(movie_timescale);
+    let media = u128::from(track.timescale());
+    // The edit duration has movie-tick precision. A packager may round
+    // the sample end down to the previous movie tick.
+    let end_limit = (u128::from(edit.segment_duration) + 1) * media;
+    for sample in samples {
+        let Some(start) = sample.presentation_time.checked_sub(edit.media_time) else {
+            return Ok(0);
+        };
+        let end = u128::from(start) + u128::from(sample.duration);
+        if end * movie >= end_limit {
+            return Ok(0);
+        }
+    }
+    let gap_ticks = (u128::from(gap) * media + movie / 2) / movie;
+    let gap_ticks = u64::try_from(gap_ticks)
+        .map_err(|_| VideoError::Container("MP4 empty edit exceeds u64 ticks".into()))?;
+    i64::try_from(i128::from(gap_ticks) - i128::from(edit.media_time))
+        .map_err(|_| VideoError::Container("MP4 timeline shift exceeds i64 ticks".into()))
 }
 
 fn index_progressive_samples(track: &mp4::Mp4Track) -> Result<IndexedTrackSamples, VideoError> {
@@ -569,6 +646,7 @@ fn index_progressive_samples(track: &mp4::Mp4Track) -> Result<IndexedTrackSample
 
     Ok(IndexedTrackSamples {
         metas,
+        decode_shift: 0,
         locations: None,
     })
 }
@@ -722,6 +800,7 @@ fn index_fragment_samples(
     }
     Ok(IndexedTrackSamples {
         metas,
+        decode_shift: 0,
         locations: Some(locations),
     })
 }
@@ -1655,6 +1734,47 @@ mod tests {
             assert_eq!(data, vec![byte; 4]);
             assert_eq!((read_pts, read_keyframe), (pts, is_keyframe));
         }
+    }
+
+    #[test]
+    fn only_full_span_unit_rate_edits_translate_sample_times() {
+        let media = Media::new(
+            vec![Track::new(
+                video_spec(TRACK_ID),
+                vec![Sample::new(vec![1], Some(0), Some(100), Some(1_000), true)],
+            )],
+            TIMESCALE,
+        );
+        let bytes = ProgressiveMux::new(true).package(&media).expect("mux edit");
+        let file = write_fixture(&bytes);
+        let movie = super::open_mp4_reader(file.path()).expect("read movie");
+        let mut track = mp4::Mp4Track {
+            trak: movie.tracks()[&TRACK_ID].trak.clone(),
+            trafs: Vec::new(),
+            default_sample_duration: 0,
+        };
+        let samples = super::index_progressive_samples(&track).expect("index track");
+        let shift = |track: &mp4::Mp4Track| {
+            super::presentation_shift(track, movie.timescale(), &samples.metas).expect("map edit")
+        };
+        assert_eq!(shift(&track), -100);
+        for (start, duration, rate) in [(101, 999, 1), (100, 999, 1), (100, 1_000, 0)] {
+            let entry = &mut track
+                .trak
+                .edts
+                .as_mut()
+                .expect("edit box")
+                .elst
+                .as_mut()
+                .expect("edit list")
+                .entries[0];
+            entry.media_time = start;
+            entry.segment_duration = duration;
+            entry.media_rate = rate;
+            assert_eq!(shift(&track), 0);
+        }
+        track.trak.edts = None;
+        assert_eq!(shift(&track), 0);
     }
 
     #[test]

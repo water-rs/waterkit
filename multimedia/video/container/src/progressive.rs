@@ -145,7 +145,7 @@ impl ProgressiveTrackReader {
                     "MP4 {kind:?} track {track_id} disappeared after probing"
                 ))
             })?;
-            let indexed = index_track_samples(path, mp4_track)?;
+            let indexed = index_track_samples(path, mp4_track, reader.timescale())?;
             let presentation_end = indexed.metas.iter().fold(0_u64, |end, sample| {
                 end.max(
                     sample
@@ -389,9 +389,10 @@ impl ProgressiveTrackReader {
         let encoded = EncodedSample::new(
             track_id,
             MediaTime::new(
-                i64::try_from(sample_metadata.decode_time).map_err(|_| {
-                    Error::Container(String::from("MP4 decode timestamp exceeds i64"))
-                })?,
+                i64::try_from(
+                    i128::from(sample_metadata.decode_time) + i128::from(metadata.decode_shift),
+                )
+                .map_err(|_| Error::Container(String::from("MP4 decode timestamp exceeds i64")))?,
                 timescale,
             ),
             MediaTime::new(
@@ -483,6 +484,77 @@ mod tests {
                 .expect("sample after seek must exist")
                 .is_discontinuity()
         );
+    }
+
+    #[test]
+    fn progressive_edits_move_reordered_pictures_and_decode_preroll_together() {
+        use crate::VideoReader;
+
+        // With an earlier audio track the muxer places a leading empty edit
+        // before the video. Movie and video clocks deliberately differ.
+        for (dts, delay) in [(0, 0), (-40, 40), (80, 160)] {
+            let mut tracks = vec![video_track(
+                7,
+                vec![
+                    Sample::new(vec![1], Some(dts), Some(dts + 80), Some(40), true),
+                    Sample::new(vec![2], Some(dts + 40), Some(dts + 160), Some(40), false),
+                    Sample::new(vec![3], Some(dts + 80), Some(dts + 120), Some(40), false),
+                    Sample::new(vec![4], Some(dts + 120), Some(dts + 200), Some(40), true),
+                ],
+            )];
+            if delay != 0 {
+                tracks.push(audio_track(8, vec![5]));
+            }
+            let media = Media::new(tracks, 90_000);
+            let bytes = ProgressiveMux::new(true)
+                .package(&media)
+                .expect("mux edited video");
+            let mut file = NamedTempFile::new().expect("create edited video");
+            file.write_all(&bytes).expect("write edited video");
+            let mut reader = ProgressiveTrackReader::open(file.path(), TrackKind::Video)
+                .expect("open edited track");
+            let video = VideoReader::open(file.path()).expect("open edited video");
+            let duration = Duration::from_millis(delay + 160);
+            assert_eq!(reader.tracks()[0].duration(), duration);
+            assert_eq!(video.duration(), Some(duration));
+            for (index, pts) in [0, 80, 40, 120].into_iter().enumerate() {
+                let sample = reader
+                    .read_sample()
+                    .expect("read picture")
+                    .expect("picture");
+                let tick = i64::try_from(delay).expect("test delay fits i64");
+                let frame = i64::try_from(index).expect("test index fits i64");
+                assert_eq!(sample.decode_time().ticks(), tick + frame * 40 - 80);
+                assert_eq!(sample.presentation_time().ticks(), tick + pts);
+                assert_eq!(
+                    sample.data().as_ref(),
+                    [u8::try_from(index + 1).expect("test byte")]
+                );
+                assert_eq!(
+                    video.sample_info(index),
+                    Some((
+                        delay + u64::try_from(pts).expect("test PTS"),
+                        40,
+                        matches!(index, 0 | 3)
+                    ))
+                );
+            }
+            let target = Duration::from_millis(delay + 40);
+            assert_eq!(reader.seek_to(target).expect("seek picture"), target);
+            assert_eq!(
+                reader
+                    .read_sample()
+                    .expect("read seek")
+                    .expect("picture")
+                    .data()
+                    .as_ref(),
+                [3]
+            );
+            assert_eq!(
+                reader.seek_to_keyframe(target).expect("seek sync sample"),
+                Duration::from_millis(delay)
+            );
+        }
     }
 
     #[test]

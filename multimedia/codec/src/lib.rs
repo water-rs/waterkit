@@ -428,7 +428,9 @@ impl Decoder {
 
                 #[cfg(waterkit_av1_software)]
                 CodecType::Av1 => Ok(Self {
-                    inner: DecoderInner::Av1(software::av1::Av1Decoder::new()?),
+                    inner: DecoderInner::Av1(software::av1::Av1Decoder::new(
+                        config.is_real_time(),
+                    )?),
                 }),
 
                 #[cfg(not(waterkit_av1_software))]

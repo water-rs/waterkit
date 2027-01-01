@@ -385,12 +385,22 @@ impl Av1Sample for TenBitSample {
 }
 
 impl Av1Decoder {
-    pub fn new() -> Result<Self, CodecError> {
+    fn settings(real_time: bool) -> Dav1dSettings {
         let mut settings = MaybeUninit::<Dav1dSettings>::uninit();
         unsafe {
             rav1d_lib::dav1d_default_settings(NonNull::from(&mut settings).cast());
         }
         let mut settings = unsafe { settings.assume_init() };
+        if real_time {
+            // One frame context avoids waiting for later packets. Tile and row
+            // workers still use the parallelism selected by rav1d.
+            settings.max_frame_delay = 1;
+        }
+        settings
+    }
+
+    pub fn new(real_time: bool) -> Result<Self, CodecError> {
+        let mut settings = Self::settings(real_time);
         let mut ctx = None;
         let status = unsafe {
             rav1d_lib::dav1d_open(
@@ -726,6 +736,15 @@ impl Drop for Av1Decoder {
 #[cfg(test)]
 mod tests {
     use super::{Av1Decoder, PictureLayout, TenBitSample};
+
+    #[test]
+    fn real_time_limits_frame_delay_without_limiting_workers() {
+        let offline = Av1Decoder::settings(false);
+        let live = Av1Decoder::settings(true);
+        assert_eq!(offline.max_frame_delay, 0, "automatic frame delay");
+        assert_eq!(live.max_frame_delay, 1);
+        assert_eq!(live.n_threads, offline.n_threads);
+    }
 
     #[test]
     fn ten_bit_444_is_downsampled_to_p010() {

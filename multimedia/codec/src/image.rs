@@ -360,7 +360,7 @@ fn decode_avif_software(data: &[u8]) -> Result<DecodedImage, CodecError> {
 
 #[cfg(all(waterkit_av1_software, any(test, not(target_vendor = "apple"))))]
 fn decode_av1_item(data: &[u8], item_name: &str) -> Result<CpuFrame, CodecError> {
-    let mut decoder = Av1Decoder::new()?;
+    let mut decoder = Av1Decoder::new(false)?;
     decoder
         .decode(crate::DecodePacket::new(data, std::time::Duration::ZERO))?
         .into_iter()

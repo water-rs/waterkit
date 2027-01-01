@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/water-rs/waterkit/compare/waterkit-dialog-v0.4.0...waterkit-dialog-v0.5.0) - 2027-01-01
+
+### Fixed
+
+- *(dialog)* remove the stale iOS delegate lint expectation
+
 ## [0.3.1](https://github.com/water-rs/waterkit/compare/waterkit-dialog-v0.3.0...waterkit-dialog-v0.3.1) - 2026-12-09
 
 ### Added

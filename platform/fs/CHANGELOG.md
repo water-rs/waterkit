@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/water-rs/waterkit/compare/waterkit-fs-v0.4.0...waterkit-fs-v0.5.0) - 2027-01-01
+
+### Fixed
+
+- resolve workspace Clippy findings on Rust 1.101
+
 ## [0.2.0](https://github.com/water-rs/waterkit/compare/waterkit-fs-v0.1.4...waterkit-fs-v0.2.0) - 2026-10-16
 
 ### Other

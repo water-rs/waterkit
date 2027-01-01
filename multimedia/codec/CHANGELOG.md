@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/water-rs/waterkit/compare/waterkit-codec-v0.4.0...waterkit-codec-v0.5.0) - 2027-01-01
+
+### Fixed
+
+- *(codec)* honor real-time frame delay for software AV1
+- resolve workspace Clippy findings on Rust 1.101
+
+### Other
+
+- *(codec)* copy AV1 rows without resampling matching chroma
+
 ## [0.4.0](https://github.com/water-rs/waterkit/compare/waterkit-codec-v0.3.1...waterkit-codec-v0.4.0) - 2026-12-10
 
 ### Added

@@ -351,6 +351,8 @@ trait Av1Sample {
 
     unsafe fn read(ptr: *const u8, byte_offset: usize) -> u16;
     fn append(value: u16, output: &mut Vec<u8>);
+    fn append_luma(row: &[u8], output: &mut Vec<u8>);
+    fn interleave(u: &[u8], v: &[u8], output: &mut Vec<u8>);
 }
 
 struct EightBitSample;
@@ -358,6 +360,14 @@ struct EightBitSample;
 impl Av1Sample for EightBitSample {
     const BYTES: usize = 1;
     const NEUTRAL_CHROMA: u16 = 128;
+
+    fn append_luma(row: &[u8], output: &mut Vec<u8>) {
+        output.extend_from_slice(row);
+    }
+
+    fn interleave(u: &[u8], v: &[u8], output: &mut Vec<u8>) {
+        output.extend(u.iter().zip(v).flat_map(|(&u, &v)| [u, v]));
+    }
 
     unsafe fn read(ptr: *const u8, byte_offset: usize) -> u16 {
         u16::from(unsafe { *ptr.add(byte_offset) })
@@ -373,6 +383,19 @@ struct TenBitSample;
 impl Av1Sample for TenBitSample {
     const BYTES: usize = 2;
     const NEUTRAL_CHROMA: u16 = 512;
+
+    fn append_luma(row: &[u8], output: &mut Vec<u8>) {
+        for &sample in row.as_chunks::<2>().0 {
+            Self::append(u16::from_ne_bytes(sample), output);
+        }
+    }
+
+    fn interleave(u: &[u8], v: &[u8], output: &mut Vec<u8>) {
+        for (&u, &v) in u.as_chunks::<2>().0.iter().zip(v.as_chunks::<2>().0) {
+            Self::append(u16::from_ne_bytes(u), output);
+            Self::append(u16::from_ne_bytes(v), output);
+        }
+    }
 
     unsafe fn read(ptr: *const u8, byte_offset: usize) -> u16 {
         let bytes = unsafe { slice::from_raw_parts(ptr.add(byte_offset), Self::BYTES) };
@@ -669,24 +692,41 @@ impl Av1Decoder {
         output: &mut Vec<u8>,
     ) {
         for row in 0..layout.height {
-            for column in 0..layout.width {
-                let offset = row * layout.y_stride + column * S::BYTES;
-                let sample = unsafe { S::read(y_ptr, offset) };
-                S::append(sample, output);
+            // picture_layout validates the stride. Padding after the visible
+            // samples need not be readable, even on the last row.
+            let y = unsafe {
+                slice::from_raw_parts(y_ptr.add(row * layout.y_stride), layout.width * S::BYTES)
+            };
+            S::append_luma(y, output);
+        }
+
+        let Some((u_ptr, v_ptr)) = chroma_ptrs else {
+            for _ in 0..layout.uv_size / S::BYTES {
+                S::append(S::NEUTRAL_CHROMA, output);
             }
+            return;
+        };
+        if (layout.source_uv_width, layout.source_uv_height) == (layout.uv_width, layout.uv_height)
+        {
+            let bytes = layout.uv_width * S::BYTES;
+            for row in 0..layout.uv_height {
+                let offset = row * layout.uv_stride;
+                // Both chroma planes use the same validated stride.
+                let u = unsafe { slice::from_raw_parts(u_ptr.add(offset), bytes) };
+                let v = unsafe { slice::from_raw_parts(v_ptr.add(offset), bytes) };
+                S::interleave(u, v, output);
+            }
+            return;
         }
 
         for row in 0..layout.uv_height {
             for column in 0..layout.uv_width {
-                let (u, v) =
-                    chroma_ptrs.map_or((S::NEUTRAL_CHROMA, S::NEUTRAL_CHROMA), |(u_ptr, v_ptr)| {
-                        (
-                            Self::downsample_chroma::<S>(layout, u_ptr, column, row),
-                            Self::downsample_chroma::<S>(layout, v_ptr, column, row),
-                        )
-                    });
-                S::append(u, output);
-                S::append(v, output);
+                for plane in [u_ptr, v_ptr] {
+                    S::append(
+                        Self::downsample_chroma::<S>(layout, plane, column, row),
+                        output,
+                    );
+                }
             }
         }
     }
@@ -735,7 +775,7 @@ impl Drop for Av1Decoder {
 
 #[cfg(test)]
 mod tests {
-    use super::{Av1Decoder, PictureLayout, TenBitSample};
+    use super::{Av1Decoder, EightBitSample, PictureLayout, TenBitSample};
 
     #[test]
     fn real_time_limits_frame_delay_without_limiting_workers() {
@@ -747,7 +787,49 @@ mod tests {
     }
 
     #[test]
-    fn ten_bit_444_is_downsampled_to_p010() {
+    fn odd_nv12_rows_skip_padding_and_keep_the_last_chroma_pair() {
+        let y = [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9];
+        let u = [10, 12, 255, 14, 16];
+        let v = [11, 13, 255, 15, 17];
+        let layout = PictureLayout {
+            width: 3,
+            height: 3,
+            width_u32: 3,
+            height_u32: 3,
+            bit_depth: 8,
+            y_stride: 4,
+            uv_stride: 3,
+            source_uv_width: 2,
+            source_uv_height: 2,
+            uv_width: 2,
+            uv_height: 2,
+            has_chroma: true,
+            y_size: 9,
+            uv_size: 8,
+        };
+        let mut output = Vec::new();
+        Av1Decoder::copy_to_biplanar::<EightBitSample>(
+            &layout,
+            y.as_ptr(),
+            Some((u.as_ptr(), v.as_ptr())),
+            &mut output,
+        );
+        assert_eq!(output, (1..=17).collect::<Vec<_>>());
+        output.clear();
+        let gray = PictureLayout {
+            has_chroma: false,
+            source_uv_width: 0,
+            source_uv_height: 0,
+            uv_stride: 0,
+            ..layout
+        };
+        Av1Decoder::copy_to_biplanar::<EightBitSample>(&gray, y.as_ptr(), None, &mut output);
+        assert_eq!(output[..9], [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(output[9..], [128; 8]);
+    }
+
+    #[test]
+    fn ten_bit_chroma_is_interleaved_or_downsampled_to_p010() {
         let y = [0_u16, 256, 512, 1023];
         let u = [0_u16, 100, 200, 300];
         let v = [400_u16, 500, 600, 700];
@@ -767,19 +849,25 @@ mod tests {
             y_size: 8,
             uv_size: 4,
         };
-        let mut output = Vec::new();
-        Av1Decoder::copy_to_biplanar::<TenBitSample>(
-            &layout,
-            y.as_ptr().cast(),
-            Some((u.as_ptr().cast(), v.as_ptr().cast())),
-            &mut output,
-        );
-        let samples: Vec<u16> = output
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|bytes| u16::from_le_bytes(*bytes) >> 6)
-            .collect();
-        assert_eq!(samples, [0, 256, 512, 1023, 150, 550]);
+        let subsampled = PictureLayout {
+            source_uv_width: 1,
+            source_uv_height: 1,
+            ..layout
+        };
+        for (input, expected_uv) in [(&subsampled, [0, 400]), (&layout, [150, 550])] {
+            let mut output = Vec::new();
+            Av1Decoder::copy_to_biplanar::<TenBitSample>(
+                input,
+                y.as_ptr().cast(),
+                Some((u.as_ptr().cast(), v.as_ptr().cast())),
+                &mut output,
+            );
+            let expected: Vec<_> = y
+                .into_iter()
+                .chain(expected_uv)
+                .flat_map(|sample| (sample << 6).to_le_bytes())
+                .collect();
+            assert_eq!(output, expected);
+        }
     }
 }
